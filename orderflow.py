@@ -1,0 +1,229 @@
+"""Approximate volume footprint / order flow for Nifty FUTURES (the index itself has no volume).
+
+Indian retail feeds send snapshots (about 1 per second at best), not every trade, so the exchange does not
+tell us which side was the aggressor. Each poll we take the volume traded since the last poll and classify it:
+  - last price at/above the previous best ask  -> buyers lifted the offer (BUY volume)
+  - last price at/below the previous best bid  -> sellers hit the bid   (SELL volume)
+  - in between: tick rule (up-tick = buy, down-tick = sell, unchanged = same side as last time)
+So delta, CVD and the footprint are ESTIMATES. Use them as a confirmation filter, never on their own.
+
+Per 1-minute bar it keeps: buy/sell volume at each price bucket, delta, cumulative delta (CVD), POC,
+stacked imbalances, absorption and delta divergence. Every closed bar is appended to
+data/footprint_YYYY-MM-DD.csv for later study in Excel/pandas.
+"""
+import csv
+import os
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+
+@dataclass
+class FlowBar:
+    start: str                                   # "HH:MM"
+    o: float
+    h: float
+    l: float
+    c: float
+    buy: float = 0.0
+    sell: float = 0.0
+    levels: Dict[float, List[float]] = field(default_factory=dict)   # bucket price -> [buy_vol, sell_vol]
+    cvd_end: float = 0.0
+
+    @property
+    def vol(self):
+        return self.buy + self.sell
+
+    @property
+    def delta(self):
+        return self.buy - self.sell
+
+    @property
+    def delta_pct(self):
+        return self.delta / self.vol * 100 if self.vol else 0.0
+
+    @property
+    def poc(self):
+        if not self.levels:
+            return None
+        return max(self.levels, key=lambda p: sum(self.levels[p]))
+
+
+class OrderFlow:
+    def __init__(self, bucket_points=5.0, imbalance_ratio=3.0, min_level_vol=0.0, log_dir="data", day=None):
+        self.bucket = bucket_points
+        self.ratio = imbalance_ratio
+        self.min_level_vol = min_level_vol
+        self.bars: List[FlowBar] = []
+        self.cur: Optional[FlowBar] = None
+        self.cvd = 0.0
+        self.prev_px = self.prev_bid = self.prev_ask = None
+        self.last_side = 1
+        self.log_path = os.path.join(log_dir, f"footprint_{day}.csv") if day else None
+
+    # ---------------------------------------------------------------- feed every poll
+    def on_event(self, ts, price, vol_delta, bid=None, ask=None):
+        """Returns the FlowBar that just closed (once a minute), else None."""
+        start = ts.strftime("%H:%M")
+        closed = None
+        if self.cur is None or self.cur.start != start:
+            if self.cur is not None:
+                self.cur.cvd_end = self.cvd
+                self.bars.append(self.cur)
+                closed = self.cur
+                self._log(closed)
+            self.cur = FlowBar(start, price, price, price, price)
+        b = self.cur
+        b.h, b.l, b.c = max(b.h, price), min(b.l, price), price
+        if vol_delta and vol_delta > 0:
+            side = self._classify(price)
+            lvl = round(price / self.bucket) * self.bucket
+            cell = b.levels.setdefault(lvl, [0.0, 0.0])
+            if side > 0:
+                b.buy += vol_delta; cell[0] += vol_delta; self.cvd += vol_delta
+            else:
+                b.sell += vol_delta; cell[1] += vol_delta; self.cvd -= vol_delta
+            self.last_side = side
+        self.prev_px = price
+        self.prev_bid, self.prev_ask = bid or self.prev_bid, ask or self.prev_ask
+        return closed
+
+    def _classify(self, price):
+        if self.prev_ask and price >= self.prev_ask:
+            return 1
+        if self.prev_bid and price <= self.prev_bid:
+            return -1
+        if self.prev_px is not None and price != self.prev_px:
+            return 1 if price > self.prev_px else -1
+        return self.last_side
+
+    # ---------------------------------------------------------------- session volume profile
+    def session_profile(self):
+        """Buy/sell volume per price bucket for the whole session so far (closed bars + current bar)."""
+        prof = {}
+        for b in self.bars + ([self.cur] if self.cur else []):
+            for p, (bv, sv) in b.levels.items():
+                cell = prof.setdefault(p, [0.0, 0.0])
+                cell[0] += bv; cell[1] += sv
+        return prof
+
+    def value_area(self, pct=0.70):
+        """Session POC and the value area (the price range holding ~70% of volume), like a market profile."""
+        prof = self.session_profile()
+        if not prof:
+            return None
+        tot = {p: v[0] + v[1] for p, v in prof.items()}
+        prices = sorted(tot)
+        poc = max(tot, key=tot.get)
+        total, i = sum(tot.values()), prices.index(poc)
+        lo = hi = i
+        inside = tot[poc]
+        while inside < pct * total and (lo > 0 or hi < len(prices) - 1):
+            up = tot[prices[hi + 1]] if hi < len(prices) - 1 else -1
+            dn = tot[prices[lo - 1]] if lo > 0 else -1
+            if up >= dn:
+                hi += 1; inside += up
+            else:
+                lo -= 1; inside += dn
+        return {"poc": poc, "val": prices[lo], "vah": prices[hi]}
+
+    # ---------------------------------------------------------------- signals
+    def stacked_imbalances(self, bar: FlowBar):
+        """Price buckets where one side traded >= ratio x the other (and the bucket has real volume)."""
+        buys, sells = [], []
+        for p, (bv, sv) in sorted(bar.levels.items()):
+            if bv + sv < self.min_level_vol:
+                continue
+            if bv >= self.ratio * max(sv, 1):
+                buys.append(p)
+            elif sv >= self.ratio * max(bv, 1):
+                sells.append(p)
+        return buys, sells
+
+    def absorption(self, bar: FlowBar, avg_vol):
+        """Heavy volume, small body, and price did NOT follow the delta: someone is soaking up the orders."""
+        if not avg_vol or bar.vol < 1.5 * avg_vol:
+            return None
+        body = abs(bar.c - bar.o)
+        rng = max(bar.h - bar.l, 1e-9)
+        if body / rng > 0.35:
+            return None
+        if bar.delta_pct <= -20 and bar.c >= bar.o:
+            return "BUY_ABSORPTION"      # sellers hit hard, price held -> buyers absorbing (bullish)
+        if bar.delta_pct >= 20 and bar.c <= bar.o:
+            return "SELL_ABSORPTION"     # buyers lifted hard, price held -> sellers absorbing (bearish)
+        return None
+
+    def divergence(self, lookback=10):
+        """New high made on falling CVD (bearish) or new low on rising CVD (bullish), over the last N bars."""
+        if len(self.bars) < lookback:
+            return None
+        win = self.bars[-lookback:]
+        last, prior = win[-1], win[:-1]
+        if last.h >= max(b.h for b in prior) and last.cvd_end < max(b.cvd_end for b in prior):
+            return "BEARISH"
+        if last.l <= min(b.l for b in prior) and last.cvd_end > min(b.cvd_end for b in prior):
+            return "BULLISH"
+        return None
+
+    def confirms(self, direction, bar: FlowBar, min_delta_pct=15.0):
+        """Order-flow check for a breakout bar: delta in the trade's direction and no opposite divergence."""
+        div = self.divergence()
+        if direction == "LONG":
+            ok = bar.delta_pct >= min_delta_pct and div != "BEARISH"
+        else:
+            ok = bar.delta_pct <= -min_delta_pct and div != "BULLISH"
+        return ok, div
+
+    def against(self, direction, bar: FlowBar, veto_delta_pct=15.0):
+        """True when flow clearly opposes the trade (used as an optional veto)."""
+        if direction == "LONG":
+            return bar.delta_pct <= -veto_delta_pct or self.divergence() == "BEARISH"
+        return bar.delta_pct >= veto_delta_pct or self.divergence() == "BULLISH"
+
+    # ---------------------------------------------------------------- output
+    def line(self, bar: FlowBar):
+        bi, si = self.stacked_imbalances(bar)
+        extra = []
+        if bi:
+            extra.append(f"buy imb {','.join(f'{p:.0f}' for p in bi)}")
+        if si:
+            extra.append(f"sell imb {','.join(f'{p:.0f}' for p in si)}")
+        return (f"FLOW {bar.start} fut {bar.c:,.1f} vol {bar.vol:,.0f} delta {bar.delta:+,.0f} "
+                f"({bar.delta_pct:+.0f}%) CVD {bar.cvd_end:+,.0f} POC {bar.poc or 0:,.0f}"
+                + (" | " + "; ".join(extra) if extra else ""))
+
+    def summary(self, n=10):
+        """Compact view for Claude."""
+        bars = self.bars[-n:]
+        if not bars:
+            return None
+        avg = sum(b.vol for b in self.bars[-20:]) / min(len(self.bars), 20)
+        last = bars[-1]
+        bi, si = self.stacked_imbalances(last)
+        return {
+            "note": "estimated from ~1-2s snapshots (no exchange aggressor flag): use as confirmation only",
+            "cvd": round(self.cvd),
+            "last_bars": [{"t": b.start, "c": round(b.c, 1), "vol": round(b.vol), "delta": round(b.delta),
+                           "delta_pct": round(b.delta_pct), "poc": b.poc} for b in bars],
+            "last_bar_buy_imbalance_levels": bi, "last_bar_sell_imbalance_levels": si,
+            "last_bar_absorption": self.absorption(last, avg),
+            "cvd_price_divergence_10bars": self.divergence(),
+            "session_poc_value_area": self.value_area(),
+        }
+
+    def _log(self, bar: FlowBar):
+        if not self.log_path:
+            return
+        try:
+            new = not os.path.exists(self.log_path)
+            os.makedirs(os.path.dirname(self.log_path) or ".", exist_ok=True)
+            with open(self.log_path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["bar", "open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "delta",
+                                "delta_pct", "cvd", "poc", "levels(price:buy/sell)"])
+                w.writerow([bar.start, bar.o, bar.h, bar.l, bar.c, round(bar.vol), round(bar.buy), round(bar.sell),
+                            round(bar.delta), round(bar.delta_pct, 1), round(bar.cvd_end), bar.poc,
+                            " ".join(f"{p:.0f}:{v[0]:.0f}/{v[1]:.0f}" for p, v in sorted(bar.levels.items()))])
+        except OSError:
+            pass

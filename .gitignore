@@ -1,0 +1,15 @@
+# Python / IDE
+.venv/
+__pycache__/
+*.pyc
+.idea/
+
+# Secrets: never commit
+.upstox_token
+.env
+.streamlit/secrets.toml
+
+# Private trading data and logs (generated at run time)
+data/
+claude_log.jsonl
+*.jsonl
