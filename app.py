@@ -7,7 +7,9 @@ In the sidebar: log in to Upstox (once each morning), then press Start. Weekends
 Everything shown is a rule-based reading of the data for your own decisions, not financial advice.
 """
 import time
-from datetime import datetime
+from datetime import datetime, time as dtime
+
+import feeds
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -16,8 +18,14 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import collector as C
+import footprint_view
+import history_store as HS
+import reset_history as RH
 import livechart
+import profile_view
 import triggers_view
+import history_view
+import triggers as TRIG
 from charts import tidy, regroup_flow, footprint_figure
 
 # ----------------------------------------------------------------------------- look and feel
@@ -77,7 +85,9 @@ def get_collector():
 
 
 col = get_collector()
-if not hasattr(col, "trigger_cfg"):          # collector cached from older code (app edited while running): replace it
+if not (hasattr(col, "trigger_cfg") and hasattr(col, "profile_cfg") and hasattr(col.trigger_cfg, "eff")
+        and hasattr(col.trigger_cfg, "max_capital_per_day")
+        and hasattr(col, "resume_note")):          # collector cached from older code (app edited while running): replace it
     import importlib
     try:
         col.stop()
@@ -86,7 +96,7 @@ if not hasattr(col, "trigger_cfg"):          # collector cached from older code 
     importlib.reload(C)
     get_collector.clear()
     col = get_collector()
-livechart.start(lambda: col.state)
+livechart.start(lambda: col.state, running=lambda: col.running())
 
 
 def show(fig, key):
@@ -148,13 +158,27 @@ sources = ["Upstox (live)", "Simulator (practice)"]
 src = st.sidebar.radio("Data source", sources, index=1 if col.source == "sim" else 0, label_visibility="collapsed")
 use_claude = st.sidebar.checkbox("Claude reviews setups (Pro via Claude Code)", value=col.cfg.analyst.enabled)
 speed = 30.0
+sim_seed, sim_start = None, None
 if src.startswith("Sim"):
     speed = st.sidebar.select_slider("Simulator speed (x real time)", [1, 5, 10, 30, 60, 120], value=30)
+    if "sim_start" not in st.session_state:
+        st.session_state["sim_start"] = dtime(9, 15)
+    if st.sidebar.button("⏩ Jump to now (IST)", help="Set the start time to the current India time; the "
+                                                     "simulator fast-forwards the day up to it, then runs live"):
+        n = feeds.now_ist()
+        st.session_state["sim_start"] = max(dtime(9, 15), min(dtime(15, 29), dtime(n.hour, n.minute)))
+    sim_start = st.sidebar.time_input("Simulator start time", key="sim_start", step=60,
+                                      help="09:15 = watch the whole day. Later = fast-forward 09:15 to this time "
+                                           "through the catch-up path (no alerts or Claude), then run at the speed "
+                                           "above.")
+    sim_seed = int(st.sidebar.number_input("Simulator seed", 0, 999, C.default_sim_seed(feeds.today_ist()), 1,
+                                           help="Same seed = same synthetic day, so a restart resumes it."))
 
 b1, b2 = st.sidebar.columns(2)
 running = col.running()
 if btn(b1, "⟳ Restart" if running else "▶ Start", type="primary"):
-    col.start("upstox" if src.startswith("Upstox") else "sim", claude=use_claude, speed=float(speed))
+    col.start("upstox" if src.startswith("Upstox") else "sim", claude=use_claude, speed=float(speed),
+              seed=sim_seed, start_at=sim_start)
     time.sleep(0.3)
     st.rerun()
 if btn(b2, "■ Stop", disabled=not running):
@@ -203,12 +227,88 @@ n_strikes = st.sidebar.slider("Option chain: strikes each side of ATM", 4, 12, 8
 n_bars = st.sidebar.slider("Footprint: candles shown", 5, 40, 12)
 with st.sidebar.expander("Trade triggers settings"):
     tc = col.trigger_cfg                    # shared with the running engine: changes apply from the next candle
-    tc.rr_t1 = st.number_input("Target 1 (R multiple)", 1.0, 5.0, float(tc.rr_t1), 0.5)
-    tc.rr_t2 = st.number_input("Target 2 (R multiple)", 1.5, 8.0, float(max(tc.rr_t2, tc.rr_t1 + 0.5)), 0.5)
-    tc.max_trades_per_day = st.number_input("Max trades per day", 1, 10, int(tc.max_trades_per_day), 1)
-    tc.no_entries_after = st.time_input("No new entries after", tc.no_entries_after, step=300)
-    tc.expiry_no_entries_after = st.time_input("Expiry day: no entries after", tc.expiry_no_entries_after, step=300)
+    st.caption("Automatic paper-trading test: every signal is taken at the breakout, up to the daily limits.")
+    codes = [n.split()[0] for n in TRIG.ALL_STRATEGIES]
+    names = {n.split()[0]: n for n in TRIG.ALL_STRATEGIES}
+    tc.disabled_strategies = tuple(st.multiselect(
+        "Disabled strategies", codes, default=[c for c in codes if c in tuple(tc.disabled_strategies or ())],
+        format_func=lambda c: names[c], key="trig_disabled",
+        help="The engine skips these: no signals, no trades. Default S3 (failed breakout)."))
+    tc.max_trades_per_day = int(st.number_input("Max trades per day", 1, 100, int(tc.max_trades_per_day or 10), 1,
+                                                key="trig_max_trades"))
+    tc.max_capital_per_day = float(st.number_input("Max capital per day, Rs", 50000, 10000000,
+                                                   int(tc.max_capital_per_day or 500000), 50000,
+                                                   key="trig_max_cap",
+                                                   help="Sum of the capital of all trades opened today (not "
+                                                        "reduced when a trade exits)."))
+    tc.capital_target = float(st.number_input("Capital per trade (target), Rs", 5000, 1000000,
+                                              int(tc.capital_target), 5000, key="trig_cap_target"))
+    tc.capital_buffer_max = float(st.number_input("Capital per trade (buffer max), Rs", int(tc.capital_target),
+                                                  2000000, int(max(tc.capital_buffer_max, tc.capital_target)), 5000,
+                                                  key="trig_cap_buffer",
+                                                  help="Never more lots than this; 1 lot is always taken (flagged "
+                                                       "if above)."))
+    tc.rr_t1 = st.number_input("Target (R multiple)", 1.0, 5.0, float(tc.rr_t1), 0.5, key="trig_rr")
+    tc.slippage_points = float(st.number_input("Slippage (premium points)", 0.0, 20.0, float(tc.slippage_points),
+                                               0.5, key="trig_slip",
+                                               help="Added to the entry and taken off the exit."))
+    tc.testing_mode = st.toggle("No loss stop / cooldown / one-at-a-time (test mode)",
+                                value=bool(getattr(tc, "testing_mode", True)), key="trig_testing",
+                                help="On: entries 09:20-15:00, square-off 15:20, every signal its own trade (only the "
+                                     "daily limits and the same-strategy guard apply). Off: the older normal limits.")
+    if tc.testing_mode:
+        tc.testing_entries_until = st.time_input("Entries until", tc.testing_entries_until, step=300,
+                                                 help=f"Last entry. Square-off {tc.testing_square_off:%H:%M}.")
+    else:
+        tc.no_entries_after = st.time_input("No new entries after", tc.no_entries_after, step=300)
+        tc.expiry_no_entries_after = st.time_input("Expiry day: no entries after", tc.expiry_no_entries_after, step=300)
+    tc.basis_max_dev = st.number_input("Basis warning: max gap from fair (pts)", 10.0, 500.0,
+                                       float(tc.basis_max_dev), 5.0)
     trig_min_score = st.slider("Show triggers with score at least", 0, 100, 0, 5)
+with st.sidebar.expander("Reset history"):
+    _start = HS.start_date(col.data_dir)
+    st.caption("Start the paper-trading test fresh from today. Everything recorded so far (trade triggers, paper "
+               "trades, History archives, daily results, saved minute and order-flow data, the last desk state, "
+               "Claude's past views) is first zipped into backups/, then removed. Kept: the Upstox login, settings, "
+               "and data/profile_history (market data for the Market Profile). The desk is stopped first."
+               + (f" History currently starts on {_start}." if _start else ""))
+    _items = RH.plan()
+    st.caption(f"Would remove {sum(len(i['files']) for i in _items)} files "
+               f"({sum(i['bytes'] for i in _items) / 1e6:.1f} MB) in {len(_items)} places.")
+    _typed = st.text_input("Type RESET to confirm", key="reset_confirm", placeholder="RESET")
+    if st.button("Back up and reset", key="reset_go", disabled=_typed.strip() != "RESET", type="primary"):
+        if col.running():
+            col.stop()
+            if col._thread is not None:
+                col._thread.join(timeout=15)       # let the old run finish its last write
+        col.state, col.resume_info, col.notice = None, None, None
+        col.strat = col.bridge = col.profile = col.store = None   # no old session left in memory
+        try:
+            _res = RH.reset()
+        except Exception as _e:
+            st.error(f"Backup failed, nothing was deleted: {_e}")
+        else:
+            st.session_state.pop("_raw_zip_LIVE", None)
+            st.session_state.pop("reset_confirm", None)
+            st.cache_data.clear()
+            st.cache_resource.clear()               # a fresh collector object on the next run
+            st.session_state["_reset_done"] = _res
+            st.rerun()
+    if st.session_state.get("_reset_done"):
+        _res = st.session_state["_reset_done"]
+        st.success(f"History reset. Press Start. ({_res['files']} files removed; history now starts from "
+                   f"{_res['start']['start_date']}.)")
+        if _res["backup"]:
+            st.code(_res["backup"], language=None)
+        for _p in _res["problems"]:
+            st.warning(f"Could not remove {_p}")
+with st.sidebar.expander("Market Profile"):
+    pc = col.profile_cfg                    # shared with the running profile: recomputed on the next candle
+    pc.row_size = float(st.select_slider("Row size (points)", [5, 10, 20], value=int(pc.row_size)))
+    pc.period_minutes = int(st.number_input("Period (minutes per letter)", 15, 60, int(pc.period_minutes), 15))
+    pc.value_area_pct = st.slider("Value area (%)", 50, 90, int(round(pc.value_area_pct * 100)), 5) / 100
+    pc.ib_minutes = int(st.number_input("Initial balance (minutes from 09:15)", 30, 120, int(pc.ib_minutes), 30))
+    pc.composite_days = int(st.slider("Composite days", 1, 5, int(pc.composite_days)))
 with st.sidebar.expander("Collector log"):
     for t, m in col.log[-25:][::-1]:
         st.text(f"{t} {m}")
@@ -219,7 +319,8 @@ st.sidebar.caption("Data is collected every ~2 s in the background; the refresh 
 
 # ============================================================================= page sections
 STATUS_COLOUR = {"live": GREEN, "simulating": BLUE, "error": RED, "stopped": GREY, "starting": AMBER,
-                 "connecting": AMBER}
+                 "connecting": AMBER, "resuming": AMBER, "closed": GREY, "offline": AMBER,
+                 "simulation finished": GREY}
 
 
 def status_strip(s):
@@ -230,14 +331,20 @@ def status_strip(s):
     with left:
         meta = (f"{s['source']} · market time {s['time_ist'][11:]} IST · data {age:.0f}s old · {col.polls} polls · "
                 f"page refresh every {refresh_label}") if s else "no data yet"
-        st.markdown(f"<span class='pill' style='background:{colour}'>{status.upper()}</span>"
+        label = col.status_label() if hasattr(col, "status_label") else status.upper()
+        st.markdown(f"<span class='pill' style='background:{colour}'>{label}</span>"
                     f"&nbsp;&nbsp;<span class='muted'>{meta}</span>", unsafe_allow_html=True)
+        if getattr(col, "resume_note", ""):
+            st.markdown(f"<div class='muted' style='font-size:12.5px;margin-top:2px'>{col.resume_note}</div>",
+                        unsafe_allow_html=True)
     with right:
         btn(st, "🔄 Refresh now", key="refresh_now")
     if age is not None and age > 60 and status == "live":
         st.warning("No fresh data for over a minute. Check the collector log in the sidebar.")
     if col.error:
         st.error(col.error)
+    if getattr(col, "notice", None):
+        st.warning(col.notice)
 
 
 def main_kpis(s):
@@ -477,8 +584,9 @@ def chain_view(s):
 def trades_view(s):
     lim = s["limits"]
     kpis([
-        kpi("Trades today", f"{lim['trades_today']} / {lim['max_trades']}"),
-        kpi("Losses", f"{lim['losses']}", f"stop after {lim['stop_after_losses']}",
+        kpi("Trades today", f"{lim['trades_today']} / {lim['max_trades'] if lim['max_trades'] is not None else 'no limit'}"),
+        kpi("Losses", f"{lim['losses']}", f"stop after {lim['stop_after_losses']}" if lim["stop_after_losses"] is not None
+            else "no loss limit (testing mode)",
             "down" if lim["losses"] else ""),
         kpi("No new entries after", lim["no_new_entries_after"], "IST"),
         kpi("Square off", lim["square_off_at"], "IST"),
@@ -542,7 +650,8 @@ def overview_view(s):
     livechart.render(chart_h, refresh_s, False, tf, n_candles)
 
 
-VIEWS = ["Overview", "Order flow & footprint", "Option chain", "Trades & Claude", "Trade Triggers"]
+VIEWS = ["Overview", "Order flow & footprint", "Volume Footprint", "Market Profile", "Option chain", "Trades & Claude", "Trade Triggers",
+         "Trade Triggers History"]
 
 # ============================================================================= layout
 t1, t2 = st.columns([2.2, 3])
@@ -560,6 +669,15 @@ view = view or "Overview"
 def page():
     s = col.state
     status_strip(s)
+    sim_running = col.running() and col.source == "sim"
+    if view in ("Trade Triggers", "Trade Triggers History"):
+        history_view.inject_css()               # shared heading / table styles of the two trigger tabs
+    if view == "Volume Footprint":             # one self-updating component; page reruns never touch it
+        footprint_view.render()
+        return
+    if view == "Trade Triggers History":       # works without a running collector: reads the LIVE archives
+        history_view.render(col.data_dir, sim_running=sim_running)
+        return
     if not s:
         if col.running():
             st.info("Collecting the first data... (Upstox takes ~10 s to load its instrument list)")
@@ -573,13 +691,14 @@ def page():
     triggers_view.toasts(s)
     if view == "Trade Triggers":
         triggers_view.render(s, table, lambda: livechart.render(chart_h, refresh_s, False, 5, 0, kind="triggers"),
-                             min_score=trig_min_score)
+                             min_score=trig_min_score, trigger_cfg=col.trigger_cfg, data_dir=col.data_dir)
         return
     main_kpis(s)
     if view != "Overview":
         suggestion_banner(s)
-    {"Overview": overview_view, "Order flow & footprint": order_flow_view, "Option chain": chain_view,
-     "Trades & Claude": trades_view}[view](s)
+    {"Overview": overview_view, "Order flow & footprint": order_flow_view,
+     "Market Profile": lambda s_: profile_view.render(s_, kpis, kpi, show, table, chart_h),
+     "Option chain": chain_view, "Trades & Claude": trades_view}[view](s)
 
 
 waiting = col.running() and col.state is None

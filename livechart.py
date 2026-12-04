@@ -3,10 +3,13 @@
 A tiny HTTP server (localhost, port 8502) runs inside the Streamlit process. It serves
   /plotly.js   the Plotly library (from the installed plotly package, no internet needed)
   /fig?...     the current price chart as JSON, built from the collector's latest state
+  /footprint.json?tf=5&row=5&ratio=3   today's footprint data (footprint_chart.py) for the Volume Footprint tab
+  /footprint   the Volume Footprint chart as a standalone page (own window / second monitor)
 The chart on the page is an HTML component whose JavaScript fetches /fig every few seconds and
 redraws it in place with Plotly.react. Streamlit never re-creates it, so it never flashes, and
 its own full-screen button (browser full screen) is not interrupted by refreshes.
 """
+import importlib
 import json
 import sys
 import threading
@@ -19,6 +22,14 @@ from plotly.offline import get_plotlyjs
 import charts
 
 PORT = 8502
+
+
+def _today_ist():
+    try:
+        import feeds
+        return feeds.today_ist()
+    except Exception:
+        return None
 _lock = threading.Lock()
 
 
@@ -27,15 +38,17 @@ def _registry():
     process, always using the latest get_state and the latest charts module."""
     reg = getattr(sys, "_livechart_registry", None)
     if reg is None:
-        reg = sys._livechart_registry = {"get_state": None, "server": None}
+        reg = sys._livechart_registry = {"get_state": None, "server": None, "running": None}
     return reg
 
 
-def start(get_state):
-    """Start the server once per process. get_state() returns the latest state dict (or None)."""
+def start(get_state, running=None):
+    """Start the server once per process. get_state() returns the latest state dict (or None); running() says
+    whether the collector runs (the footprint shows "Start the desk" when it doesn't)."""
     with _lock:
         reg = _registry()
         reg["get_state"] = get_state
+        reg["running"] = running
         if reg["server"] is not None:
             return
         js = get_plotlyjs().encode("utf-8")
@@ -52,10 +65,28 @@ def start(get_state):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _footprint(self, u):
+                q = {k: v[0] for k, v in parse_qs(u.query).items()}
+                reg_ = _registry()
+                gs, rn = reg_["get_state"], reg_.get("running")
+                try:
+                    fc = sys.modules.get("footprint_chart") or importlib.import_module("footprint_chart")
+                    s = gs() if gs else None
+                    run = rn() if rn else bool(s)
+                    body = fc.payload(s, q, running=run, today=_today_ist())
+                    self._send(200, body, "application/json")
+                except Exception as e:          # the page keeps its last good chart
+                    self._send(200, json.dumps({"error": str(e)}).encode(), "application/json")
+
             def do_GET(self):
                 u = urlparse(self.path)
                 if u.path == "/plotly.js":
                     return self._send(200, js, "application/javascript")
+                if u.path in ("/footprint", "/footprint/"):
+                    fv = sys.modules.get("footprint_view") or importlib.import_module("footprint_view")
+                    return self._send(200, fv.html(standalone=True).encode("utf-8"), "text/html; charset=utf-8")
+                if u.path == "/footprint.json":
+                    return self._footprint(u)
                 if u.path != "/fig":
                     return self._send(404, b"", "text/plain")
                 q = {k: v[0] for k, v in parse_qs(u.query).items()}

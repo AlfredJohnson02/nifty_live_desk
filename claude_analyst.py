@@ -9,6 +9,7 @@ Backends:
                     Claude Pro account. No API key needed; uses your Pro usage limits.
   "api"          -> Anthropic API with ANTHROPIC_API_KEY (billed separately, per use).
 """
+import paths as P
 import json
 import os
 import re
@@ -25,6 +26,8 @@ SYSTEM = (
     "order-book imbalance and depth, Greeks/IV/theta, and recent 1-minute price action. "
     "An 'order_flow' block (futures delta, CVD, POC, imbalances, absorption, divergence) is ESTIMATED from "
     "snapshots: use it to confirm or doubt a move, never as the only reason to trade. "
+    "Use the market profile (day type, open type, IB, value area and its migration, single prints, poor "
+    "highs/lows) to decide whether breakouts or fades are favoured today. "
     "Prefer WAIT unless several signals agree; on expiry day or with very high IV demand a stronger case. "
     "Reply with ONE JSON object only, no prose outside it, with keys: "
     '"action" ("BUY" or "WAIT"), "side" ("CE"/"PE"/null), "strike" (int/null), "entry" (premium/null), '
@@ -68,6 +71,7 @@ def market_summary(strat, ev, reason, rule_plan=None, cfg=None) -> dict:
         "chain_near_atm": near,
         "last_20_one_min_bars_futures": bars,
         "order_flow": strat.flow.summary() if getattr(strat, "flow", None) else None,
+        "market_profile": _profile_summary(strat),
         "trades_today": [{"symbol": t.symbol, "status": t.status, "entry": t.entry, "exit": t.exit_price}
                          for t in strat.trades],
         "risk_rules": {"max_trades": cfg.max_trades_per_day, "stop_after_losses": cfg.stop_after_losses,
@@ -79,6 +83,15 @@ def market_summary(strat, ev, reason, rule_plan=None, cfg=None) -> dict:
                                     "side": rule_plan.side, "entry": rule_plan.entry, "sl": rule_plan.sl,
                                     "target": rule_plan.target, "reasons": rule_plan.reasons}
     return s
+
+
+def _profile_summary(strat):
+    """Market Profile summary (SPOT levels) if the collector attached one; never breaks the request."""
+    mp = getattr(strat, "profile", None)
+    try:
+        return mp.summary() if mp is not None else None
+    except Exception as e:
+        return {"error": str(e)}
 
 
 def claude_command():
@@ -110,7 +123,7 @@ def _extract_json(text: str):
 
 
 class ClaudeAnalyst:
-    def __init__(self, backend="claude_code", model=None, timeout=120, log_path="claude_log.jsonl"):
+    def __init__(self, backend="claude_code", model=None, timeout=120, log_path=P.root("claude_log.jsonl")):
         self.backend, self.model, self.timeout, self.log_path = backend, model, timeout, log_path
         self.calls = 0
 

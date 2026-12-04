@@ -15,8 +15,13 @@ class Alerter:
     def __init__(self, cfg: AlertConfig, lot_size: int, quiet=False):
         self.cfg, self.lot, self.quiet = cfg, lot_size, quiet
         self.sent = []
+        self.replay = False          # True while the desk catches up on earlier minutes: nothing is sent
+        self.suppressed = []
 
     def __call__(self, kind, plan, ts, note=""):
+        if self.replay:
+            self.suppressed.append((ts, kind))
+            return
         subject, text, html = self._format(kind, plan, ts, note)
         self.sent.append((ts, kind, subject))
         if not self.quiet:

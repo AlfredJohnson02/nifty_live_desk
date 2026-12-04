@@ -50,7 +50,8 @@ def regroup_flow(bars, tf):
         key = _bucket(b["t"], tf)
         o = out.get(key)
         if o is None:
-            o = out[key] = dict(t=key, buy=0, sell=0, delta=0, cvd=b["cvd"], levels={})
+            o = out[key] = dict(t=key, buy=0, sell=0, delta=0, cvd=b["cvd"], levels={}, est=False)
+        o["est"] = o["est"] or bool(b.get("est"))
         o["buy"] += b["buy"]
         o["sell"] += b["sell"]
         o["delta"] += b["delta"]
@@ -64,6 +65,40 @@ def regroup_flow(bars, tf):
         o["delta_pct"] = 100 * o["delta"] / tot if tot else 0
         o["poc"] = float(max(o["levels"], key=lambda p: sum(o["levels"][p]))) if o["levels"] else None
     return list(out.values())
+
+
+def _in(t, a, b):
+    return a <= t <= b
+
+
+def resume_marks(fig, s, xs, tf=1, rows=(1,), live_label=True):
+    """Subtle markers on a category time axis (xs = the "HH:MM" labels shown, in order): a grey band over
+    minutes rebuilt from candles (estimated order flow / backfill) and a dotted line where live data starts."""
+    info = (s or {}).get("resume") or {}
+    if not xs or not info:
+        return fig
+    xs = list(xs)
+    pos = {t: i for i, t in enumerate(xs)}
+    for a, b in info.get("estimated") or []:
+        a2, b2 = _bucket(a, tf), _bucket(b, tf)
+        idx = [pos[t] for t in xs if _in(t, a2, b2)]
+        if idx:
+            for r in rows:
+                fig.add_vrect(x0=min(idx) - 0.5, x1=max(idx) + 0.5, fillcolor="#9ca3af", opacity=0.07,
+                              line_width=0, layer="below", **({} if r is None else {"row": r, "col": 1}))
+            fig.add_annotation(x=(min(idx) + max(idx)) / 2, y=1, yref="paper", text="estimated flow (backfilled)",
+                               showarrow=False, font=dict(size=10, color=MUTED), yanchor="bottom")
+    lf = info.get("live_from")
+    if lf:
+        b = _bucket(lf, tf)
+        if b in pos:
+            for r in rows:
+                fig.add_vline(x=pos[b] - 0.5, line=dict(color=BLUE, width=1, dash="dot"),
+                              **({} if r is None else {"row": r, "col": 1}))
+            if live_label:
+                fig.add_annotation(x=pos[b] - 0.5, y=1, yref="paper", text=f"live from {lf}", showarrow=False,
+                                   font=dict(size=10, color=BLUE), xanchor="left", yanchor="bottom")
+    return fig
 
 
 def price_figure(s, height, with_flow=True, tf=1, n_candles=150):
@@ -117,6 +152,7 @@ def price_figure(s, height, with_flow=True, tf=1, n_candles=150):
     if rows == 2:
         fig.update_xaxes(type="category", nticks=20, row=2, col=1)
     fig.update_yaxes(title_text="Futures", title_font=dict(size=11, color=MUTED), row=1, col=1)
+    resume_marks(fig, s, cd["t"].tolist() if not cd.empty else [], tf, rows=tuple(range(1, rows + 1)))
     return tidy(fig, height, top=40)
 
 
@@ -169,6 +205,15 @@ def footprint_figure(s, height=None, tf=1, n_bars=12):
     hm.update_layout(hovermode="closest")
     hm.update_xaxes(type="category", side="top", showgrid=False)
     hm.update_yaxes(type="category", showgrid=False)
+    est = [i for i, b in enumerate(bars) if b.get("est")]
+    for i in est:                                    # rebuilt from a candle: greyed out
+        hm.add_shape(type="rect", xref="x", yref="paper", x0=i - 0.5, x1=i + 0.5, y0=0, y1=1, line_width=0,
+                     fillcolor="rgba(156,163,175,0.30)", layer="above")
+    if est:
+        hm.add_annotation(x=est[0] - 0.5, y=0, yref="paper", xanchor="left", yanchor="top", showarrow=False,
+                          text="greyed = estimated from the 1-min candle (the desk was off): all volume at the "
+                               "close, delta from the close's position in the range",
+                          font=dict(size=11, color=MUTED))
     return hm
 
 
@@ -223,11 +268,14 @@ def triggers_figure(s, height):
                                      text=tx, hovertemplate="%{text}<extra></extra>"))
     a = tr.get("active")
     if a:
-        for name, y, c_, dash in (("Entry", a["fut_entry"], BLUE, "solid"), ("Stop", a.get("trail") or a["fut_stop"], RED, "solid"),
-                                  ("T1", a["fut_t1"], GREEN, "dot"), ("T2", a["fut_t2"], GREEN, "dash")):
+        use_t2 = (tr.get("config") or {}).get("use_t2", False)
+        lines = [("Entry", a["fut_entry"], BLUE, "solid"), ("Stop", a.get("trail") or a["fut_stop"], RED, "solid"),
+                 ("Target", a["fut_t1"], GREEN, "dot")] + ([("T2", a["fut_t2"], GREEN, "dash")] if use_t2 else [])
+        for name, y, c_, dash in lines:
             fig.add_hline(y=y, line_color=c_, line_dash=dash, line_width=2,
                           annotation_text=f"{name} {y:,.0f}", annotation_position="bottom right",
                           annotation_font=dict(size=12, color=c_))
     fig.update_xaxes(type="category", rangeslider_visible=False, nticks=20)
     fig.update_yaxes(title_text="Futures", title_font=dict(size=11, color=MUTED))
+    resume_marks(fig, s, cd["t"].tolist(), 5, rows=(None,))
     return tidy(fig, height, top=40)

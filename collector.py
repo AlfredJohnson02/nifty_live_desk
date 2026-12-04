@@ -3,19 +3,29 @@
 It runs in a thread inside the Streamlit app:  poll Upstox (or the simulator) -> rules engine + order flow
 -> optional Claude review -> alerts -> a fresh `state` dict that the page displays.
 Only one collector exists per app, however many browser tabs are open.
+
+Every start or restart RESUMES THE WHOLE DAY FROM 09:15 (resume.py): restore what this desk saved earlier today
+(session_store.py), backfill the minutes it missed from Upstox, replay them through every engine (no alerts,
+toasts or Claude), then go live. While running, each closed minute is saved so the next restart can restore it.
+After hours / weekends: the most recent session is rebuilt and shown as closed. Offline: saved data only.
 """
 import os
+import tempfile
 import threading
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, time as dtime, timedelta
 
 import feeds
+import paths as P
+import market_profile as MP
+import resume as R
+import session_store as SS
 import state as STATE
 import strategy as S
 from alerts import Alerter
 from config import Config
-from trigger_bridge import TriggerBridge, JOURNAL
+from trigger_bridge import TriggerBridge
 from triggers import TriggerConfig
 
 TOKEN_FILE = ".upstox_token"
@@ -66,11 +76,54 @@ def token_age_note():
 
 
 # ----------------------------------------------------------------------------- collector
+def default_sim_seed(day):
+    """Same synthetic day all day long (so a restart resumes it), a new one each date."""
+    return int(day.strftime("%Y%m%d")) % 1000
+
+
+class _Recorder:
+    """Saves each closed minute of the running session (futures, spot, chain) through the SessionStore queue."""
+
+    def __init__(self, store, strat, profile):
+        self.store, self.day = store, store.day
+        self.n_fut = len(strat.fut.candles)
+        self.last_spot = max(profile.candles) if (profile is not None and profile.candles) else None
+        self.chain_min = self.chain = self.fut_px = self.oi = None
+
+    def after_event(self, strat, profile, ev, source="live"):
+        try:
+            cs = strat.fut.candles
+            while self.n_fut < len(cs):
+                c = cs[self.n_fut]
+                t = datetime.combine(self.day, datetime.strptime(c.start, "%H:%M").time())
+                self.store.write_fut(t, c.o, c.h, c.l, c.c, c.v, getattr(c, "pv", c.c * c.v), self.oi, source)
+                self.n_fut += 1
+            self.oi = ev.get("fut_oi") if ev.get("fut_oi") is not None else self.oi
+            if profile is not None and profile.candles:
+                newest = max(profile.candles)
+                if self.last_spot is None or newest > self.last_spot:
+                    for t in sorted(k for k in profile.candles if self.last_spot is None or k > self.last_spot):
+                        c = profile.candles[t]
+                        self.store.write_spot(t, c.o, c.h, c.l, c.c, source)
+                    self.last_spot = newest
+            m = ev["ts"].replace(second=0, microsecond=0)
+            if self.chain_min is not None and m != self.chain_min and self.chain is not None:
+                self.store.write_chain(self.chain_min, self.chain, self.fut_px)
+            self.chain_min, self.chain, self.fut_px = m, ev.get("chain"), ev.get("fut")
+        except Exception:                         # saving must never stop the desk
+            pass
+
+
 class Collector:
     def __init__(self):
         self.cfg = Config()
+        self.data_dir = P.DATA_DIR             # absolute (paths.py): same files whatever the working directory
         self.state = None
         self.status = "stopped"
+        self.status_detail = ""            # e.g. "resumed from 09:15" / "Last session: 2026-12-02 (closed)"
+        self.notice = None                 # a clear message for the header (offline, login missing...)
+        self.resume_note = ""              # "Resuming today: restored ..., backfilled ..., replaying... done"
+        self.resume_info = None
         self.source = None
         self.error = None
         self.log = []                      # (time, message) for the page
@@ -82,7 +135,11 @@ class Collector:
         self.alerter = None
         self.trigger_cfg = TriggerConfig()     # shared with the sidebar settings; the engine reads it live
         self.bridge = None
+        self.store = None
         self._trig_err = None
+        self.profile_cfg = MP.ProfileSettings()  # Market Profile settings, shared with the sidebar
+        self.profile = None
+        self._prof_err = None
 
     # ---- control
     # Every Start begins a new "run" with its own stop flag. Stop (or a restart with another source) takes effect
@@ -91,31 +148,66 @@ class Collector:
     def running(self):
         return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
 
-    def start(self, source="upstox", claude=False, speed=30.0, seed=None):
+    def start(self, source="upstox", claude=False, speed=30.0, seed=None, start_at=None):
         if self.running():
             self.stop()
         self._gen += 1
         self._stop = threading.Event()
         self.error, self.polls, self.state, self.log = None, 0, None, []
+        self.notice, self.resume_note, self.resume_info, self.status_detail = None, "", None, ""
         self.source = source
         self.status = "starting"
         target = self._run_upstox if source == "upstox" else self._run_sim
-        self._thread = threading.Thread(target=target, daemon=True,
-                                        kwargs={"claude": claude, "speed": speed, "seed": seed,
-                                                "gen": self._gen, "stop": self._stop})
+        gen = self._gen
+
+        def run(**kw):
+            try:
+                target(**kw)
+            finally:
+                if self._mine(gen):
+                    P.remove_lock(self.data_dir)
+        P.write_lock(self.data_dir)          # data/desk.lock: reset_history.py refuses while it exists
+        self._thread = threading.Thread(target=run, daemon=True,
+                                        kwargs={"claude": claude, "speed": speed, "seed": seed, "start_at": start_at,
+                                                "gen": gen, "stop": self._stop})
         self._thread.start()
 
     def stop(self):
         self._stop.set()
         self._gen += 1                      # anything the old thread still produces is ignored
         self.status = "stopped"
+        P.remove_lock(self.data_dir)
+
+    # ---- days before the history start date (reset_history.py): shown, never saved
+    PRE_START_BANNER = "Before your history start date: not saved"
+
+    def _pre_start(self, day):
+        return P.before_start(day, self.data_dir)
+
+    def _day_files(self, day, sub="session", footprint=True):
+        """(session root, footprint path, journal path) for a day. A day before the history start date is
+        DISPLAY-ONLY: minutes go to a throwaway temp folder, no footprint CSV, no journal / results / archive."""
+        if self._pre_start(day):
+            tmp = tempfile.mkdtemp(prefix="desk_preview_")
+            self.notice = f"{self.PRE_START_BANNER} ({day} is before {P.start_date(self.data_dir)})."
+            self.note(f"{day}: {self.PRE_START_BANNER.lower()} (display only)")
+            return tmp, (os.path.join(tmp, "footprint.csv") if footprint else None), None
+        return (os.path.join(self.data_dir, sub),
+                os.path.join(self.data_dir, f"footprint_{day:%Y-%m-%d}.csv") if footprint else None,
+                os.path.join(self.data_dir, "trade_triggers.jsonl"))
 
     def _mine(self, gen):
         return gen == self._gen
 
-    def _set_status(self, gen, status):
+    def _set_status(self, gen, status, detail=None):
         if self._mine(gen):
             self.status = status
+            if detail is not None:
+                self.status_detail = detail
+
+    def status_label(self):
+        st = (self.status or "stopped").upper()
+        return f"{st} ({self.status_detail})" if self.status_detail else st
 
     def note(self, msg):
         self.log.append((datetime.now().strftime("%H:%M:%S"), msg))
@@ -131,49 +223,248 @@ class Collector:
         return S.LiveStrategy(self.cfg.strategy, self.alerter, analyst=analyst,
                               review_every_min=self.cfg.analyst.review_every_min, flow_log=live)
 
-    def _new_bridge(self, journal):
-        return TriggerBridge(self.trigger_cfg, journal_path=journal, strike_step=self.cfg.strategy.strike_step,
-                             note=self.note)
+    def _new_bridge(self, journal, session_key="LIVE"):
+        if journal is None:                      # display only (a day before the history start date)
+            return TriggerBridge(self.trigger_cfg, journal_path=None, results_path=None,
+                                 strike_step=self.cfg.strategy.strike_step, note=self.note, session_key=session_key,
+                                 alert_cfg=None)
 
-    def _publish(self, strat, ev, source, gen, bridge=None):
+        # History: archive any finished day that has no archive yet (or whose journal changed), in the background
+        def archive():
+            import history_store as HS
+            built = HS.ensure_archives(os.path.dirname(journal) or ".", HS.source_of(journal))
+            if built:
+                self.note(f"History: archived {', '.join(built)}")
+        threading.Thread(target=archive, daemon=True).start()
+        return TriggerBridge(self.trigger_cfg, journal_path=journal, strike_step=self.cfg.strategy.strike_step,
+                             note=self.note, session_key=session_key, alert_cfg=self.cfg.alerts)
+
+    def _new_profile(self, strat=None):
+        mp = MP.MarketProfile(self.profile_cfg, note=self.note)
+        if strat is not None:
+            strat.profile = mp                   # the Claude analyst adds mp.summary() to its market summary
+        return mp
+
+    def _profile_err(self, e):
+        if str(e) != self._prof_err:
+            self._prof_err = str(e)
+            self.note(f"Market profile error: {e}")
+            self.note(traceback.format_exc(limit=3))
+
+    def _tick_profile(self, profile, ev):
+        try:
+            if profile is not None:
+                profile.on_tick(ev["ts"], ev["spot"])
+        except Exception as e:                   # the profile must never stop the desk
+            self._profile_err(e)
+
+    def _publish(self, strat, ev, source, gen, bridge=None, profile=None, update_bridge=True):
         if not self._mine(gen):
             return
         st = STATE.build(strat, ev, self.cfg.strategy, source, self.alerter)
+        p_levels = p_day = None
+        if profile is not None:
+            try:
+                p_levels, p_day = profile.profile_levels(), profile.day_type_label
+            except Exception as e:
+                self._profile_err(e)
         if bridge is not None:
             try:
-                st["triggers"] = bridge.update(strat, ev)
+                st["triggers"] = (bridge.update(strat, ev, profile_levels=p_levels, day_type=p_day) if update_bridge
+                                  else bridge.pack(bridge.last_snap))
                 self._trig_err = None
             except Exception as e:             # the trigger engine must never stop the desk
                 if str(e) != self._trig_err:
                     self._trig_err = str(e)
                     self.note(f"Trade triggers error: {e}")
                     self.note(traceback.format_exc(limit=3))
+        if profile is not None:
+            try:
+                b = bridge.engine.basis.value if bridge is not None else None
+                if b is None and ev.get("fut") and ev.get("spot"):
+                    b = ev["fut"] - ev["spot"]
+                st["profile"] = profile.to_state(b, ev["spot"], ev["fut"])
+            except Exception as e:
+                self._profile_err(e)
+        st["resume"] = self.resume_info
+        st["status_label"] = self.status_label()
+        if isinstance(st.get("profile"), dict):
+            st["profile"]["resume"] = self.resume_info
         if not self._mine(gen):
             return
         self.state = st
         try:
-            STATE.publish(st)          # also saved to data/live_state.json (for other tools / later analysis)
+            STATE.publish(st, os.path.join(self.data_dir, "live_state.json"))   # also for other tools / analysis
         except OSError:
             pass
+
+    # ---- resume: restore -> backfill -> catch up
+    def _resume(self, gen, stop, strat, profile, bridge, store, until, backfill_fn, label, is_today=True,
+                basis_updates=1):
+        """Returns (ResumeReport, last replayed event or None). Never raises for missing data."""
+        day = store.day
+        rep = R.ResumeReport(day=day, until=until, source_label=label, is_today=is_today)
+        self._set_status(gen, "resuming")
+        saved = store.load_minutes(until)
+        fps = store.load_footprint()
+        for t, m in saved.items():
+            if t in fps:
+                m.flow, m.flow_saved = fps[t], True
+        rep.restored = SS.runs(saved)
+        need = [t for t in SS.session_minutes(day, until) if t not in saved]
+        back = {}
+        if need:
+            self.resume_note = rep.text() + f" (fetching {len(need)} minutes from {label}...)"
+            try:
+                back, probs = backfill_fn(need)
+            except Exception as e:
+                back, probs = {}, [f"backfill failed: {e}"]
+            rep.problems += probs
+            for p in probs:
+                self.note(f"Backfill problem: {p}")
+            for t, m in back.items():
+                if t in fps:
+                    m.flow, m.flow_saved = fps[t], True
+        rep.backfilled = SS.runs(back)
+        rep.missing = SS.find_gaps(set(saved) | set(back), day, until)
+        minutes = SS.merge_minutes(saved, back)
+        rep.estimated_flow = SS.runs(m.t for m in minutes if m.flow is None or m.flow.estimated)
+        records = SS.read_journal(bridge.engine.journal_path, day, bridge.engine.session_key) if bridge else []
+        cov = (max(saved) + timedelta(minutes=1)) if saved else None
+        if bridge is not None:
+            rep.signals_restored = bridge.engine.restore(records, until, cov)
+        self.resume_note = rep.text()
+        self.note(rep.text())
+        n0 = len(bridge.engine.signals) if bridge else 0
+        t0 = time.time()
+
+        def progress(i, n, m):
+            if i == n or i % 30 == 0:
+                self.resume_note = rep.text() + f" {m.hhmm} ({i}/{n})"
+
+        last_ev = R.catch_up(minutes, strat, profile, bridge, store, basis_updates_per_min=basis_updates,
+                             progress=progress, stop=stop, bucket=self.cfg.strategy.flow_bucket_points)
+        if bridge is not None:
+            rep.signals_replayed = len(bridge.engine.signals) - n0
+        rep.done = True
+        self.resume_note = rep.text()
+        self.note(rep.text() + f" [{len(minutes)} minutes in {time.time() - t0:.1f} s]")
+        store.flush(2.0)
+        return rep, last_ev
+
+    def _detail(self, rep, live):
+        first = SS.session_minutes(rep.day, rep.until)[:1]
+        if not rep.missing:
+            return "resumed from 09:15" if live else f"Last session: {rep.day} (closed)"
+        if first and rep.missing[0][0] == first[0]:
+            have_from = rep.missing[0][1] + timedelta(minutes=1)
+            return f"data from {have_from:%H:%M} only: backfill failed, see log"
+        return f"resumed from 09:15, gaps {SS.fmt_runs(rep.missing)}: see log"
+
+    def _session_day(self, token, now):
+        """(day to show, is it live now). A weekday with no candles by 09:20 counts as a holiday."""
+        today = now.date()
+        open_now = now.weekday() < 5 and dtime(9, 15) <= now.time() < dtime(15, 30)
+        cands, d = [], today
+        if today.weekday() < 5 and now.time() >= dtime(9, 15):
+            cands.append(today)
+        d = today - timedelta(days=1)
+        while len(cands) < 7:
+            if d.weekday() < 5:
+                cands.append(d)
+            d -= timedelta(days=1)
+        if open_now and now.time() < dtime(9, 20):
+            return today, True
+        for d in cands:
+            try:
+                rows, _ = MP.fetch_candle_rows(token, MP.INDEX_KEY, d, today)
+            except Exception as e:
+                self.note(f"Could not check the session of {d} ({e}); assuming it")
+                return d, open_now and d == today
+            if rows:
+                return d, open_now and d == today
+            self.note(f"No NIFTY 50 candles for {d} (holiday?)")
+        return cands[0], False
 
     # ---- Upstox
     def _run_upstox(self, claude=False, gen=0, stop=None, **_):
         try:
             token = saved_token(self.cfg)
             if not token:
-                raise RuntimeError("No Upstox token for today. Use 'Log in to Upstox' in the sidebar first.")
+                return self._run_offline(gen, stop, claude, "No Upstox login for today (use 'Log in to Upstox')")
             self._set_status(gen, "connecting")
             self.note("Connecting to Upstox (downloading the instrument list, ~10 s)...")
-            feed = feeds.UpstoxFeed(self.cfg.strategy, token)
-            self.note(f"Connected. Option expiry {feed.expiry}, futures {feed.fut_key}")
+            try:
+                feed = feeds.UpstoxFeed(self.cfg.strategy, token)
+            except Exception as e:
+                return self._run_offline(gen, stop, claude, f"Upstox not reachable ({e})")
+            self.note(f"Connected. Option expiry {feed.expiry}, futures {getattr(feed, 'fut_symbol', '')} "
+                      f"({feed.fut_key}, expiry {getattr(feed, 'fut_expiry', None):%d %b %Y})"
+                      if getattr(feed, "fut_expiry", None) else
+                      f"Connected. Option expiry {feed.expiry}, futures {feed.fut_key} (expiry unknown)")
+            for msg in getattr(feed, "fut_notes", []):
+                self.note(msg)
+            now = feeds.now_ist()
+            day, live = self._session_day(token, now)
             strat = self._new_strategy(claude, live=True)
-            bridge = self._new_bridge(JOURNAL)
-            bridge.load_upstox(feed, token)
+            sroot, fpath, journal = self._day_files(day)
+            store = SS.SessionStore(sroot, day, footprint_path=fpath, note=self.note)
+            if strat.flow:
+                strat.flow.log_path = store.footprint_path
+            bridge = self._new_bridge(journal, "LIVE")
+            bridge.load_upstox(feed, token, day=day)
+            profile = self._new_profile(strat)
+            self.note("Market profile: loading NIFTY 50 spot candles (previous days cached in data/profile_history)")
+            profile.load_upstox(token, day, backfill_today=False)     # today's minutes come from the resume
+            prev_oi = {}
+            if live:
+                try:
+                    first = feed.fetch()
+                    if first:
+                        prev_oi = {(k, sd): l.oi_prev for k, legs in first["chain"].strikes.items()
+                                   for sd, l in legs.items() if l.oi_prev is not None}
+                except Exception as e:
+                    self.note(f"First poll failed ({e}); option prev-day OI unknown for backfilled minutes")
+            until = now.replace(second=0, microsecond=0) if live else datetime.combine(day, dtime(15, 30))
+
+            def backfill(need):
+                return R.upstox_backfill(token, feed, day, need, store.opt_dir, self.cfg.strategy, self.note,
+                                         prev_oi, today=now.date())
+
+            basis_updates = max(1, int(60 / max(feed.poll, 0.5)))       # same basis smoothing as live polling
+            rep, last_ev = self._resume(gen, stop, strat, profile, bridge, store, until, backfill, "Upstox",
+                                        is_today=(day == now.date()), basis_updates=basis_updates)
+            if live:                         # minutes that passed while replaying: fetch and replay them too
+                until2 = feeds.now_ist().replace(second=0, microsecond=0)
+                if until2 > until and not stop.is_set():
+                    need = [t for t in SS.session_minutes(day, until2) if t >= until]
+                    try:
+                        back, probs = backfill(need)
+                        if back:
+                            ev2 = R.catch_up(SS.merge_minutes({}, back), strat, profile, bridge, store,
+                                             basis_updates_per_min=basis_updates,
+                                             bucket=self.cfg.strategy.flow_bucket_points)
+                            last_ev = ev2 or last_ev
+                        rep.backfilled = SS.runs(SS.expand(rep.backfilled) + list(back))
+                        rep.missing = SS.find_gaps(SS.expand(rep.restored) + SS.expand(rep.backfilled), day, until2)
+                        rep.until = until = until2
+                        self.note(f"Re-check: {len(back)} more minutes replayed up to {until2:%H:%M}")
+                    except Exception as e:
+                        self.note(f"Re-check after the replay failed: {e}")
+            self.resume_info = rep.info(f"{until:%H:%M}" if live else None)
             if self._mine(gen):
-                self.strat, self.bridge = strat, bridge
+                self.strat, self.bridge, self.profile, self.store = strat, bridge, profile, store
+            if last_ev is not None:
+                self._publish(strat, last_ev, "UPSTOX (resumed)", gen, bridge, profile, update_bridge=False)
+            if not live:
+                return self._closed_loop(gen, stop, claude, strat, bridge, profile, last_ev, day, "UPSTOX", rep)
+            self._set_status(gen, "live", self._detail(rep, True))
+            rec = _Recorder(store, strat, profile)
             fails = 0
             while not stop.is_set():
-                live = market_open_now()
+                if not market_open_now():
+                    self.note("Market closed (15:30 IST): no more live polling")
+                    return self._closed_loop(gen, stop, claude, strat, bridge, profile, last_ev, day, "UPSTOX", rep)
                 try:
                     ev = feed.fetch()
                     fails = 0
@@ -182,24 +473,19 @@ class Collector:
                     self.note(f"Upstox poll failed: {e}")
                     if fails >= 5 and ("401" in str(e) or "token" in str(e).lower()):
                         raise RuntimeError("Upstox token expired or invalid. Log in again from the sidebar.")
-                    time.sleep(feed.poll)
+                    stop.wait(feed.poll)
                     continue
                 if ev:
                     if not self._mine(gen):
                         break
                     self.polls += 1
-                    if live:
-                        self._set_status(gen, "live")
-                        strat.on_event(ev)
-                        self._publish(strat, ev, "UPSTOX LIVE", gen, bridge)
-                    else:
-                        # market closed: show the latest data without feeding the rules (keeps the opening range clean)
-                        self._set_status(gen, "market closed (latest data)")
-                        snap = self._new_strategy(False, live=False)
-                        snap.on_event(ev)
-                        self._publish(snap, ev, "UPSTOX (market closed)", gen)
-                stop.wait(feed.poll if live else 30)
-            self._set_status(gen, "stopped")
+                    self._tick_profile(profile, ev)
+                    strat.on_event(ev)
+                    rec.after_event(strat, profile, ev)
+                    self._publish(strat, ev, "UPSTOX LIVE", gen, bridge, profile)
+                    last_ev = ev
+                stop.wait(feed.poll)
+            self._set_status(gen, "stopped", "")
         except Exception as e:
             if self._mine(gen):
                 self.error = str(e)
@@ -207,25 +493,123 @@ class Collector:
                 self.note("ERROR: " + str(e))
                 self.note(traceback.format_exc(limit=3))
 
+    def _closed_loop(self, gen, stop, claude, strat, bridge, profile, last_ev, day, label, rep):
+        """After hours / weekend: show the rebuilt session (no live polling) and re-publish every 30 s. When a new
+        session opens, start over (restore + backfill + catch up for the new day)."""
+        self._set_status(gen, "closed", f"Last session: {day} (closed)" if not rep.missing
+                         else f"Last session: {day} (closed; gaps {SS.fmt_runs(rep.missing)})")
+        while not stop.is_set():
+            if last_ev is not None:
+                self._publish(strat, last_ev, f"{label} (last session {day}, closed)", gen, bridge, profile,
+                              update_bridge=False)
+            if market_open_now() and feeds.today_ist() != day and self._mine(gen):
+                self.note("Market open: resuming the new session")
+                return self._run_upstox(claude=claude, gen=gen, stop=stop)
+            stop.wait(30)
+        self._set_status(gen, "stopped", "")
+
+    def _run_offline(self, gen, stop, claude, why):
+        """No login / no internet: restore whatever this PC saved for the most recent day."""
+        root = os.path.join(self.data_dir, "session")
+        day = SS.latest_saved_day(root, feeds.today_ist())
+        if day is None:
+            raise RuntimeError(f"{why}. No saved session on this PC to show either.")
+        self.notice = f"{why}. Showing the data saved on this PC for {day} (no backfill, no live data)."
+        self.note(self.notice)
+        strat = self._new_strategy(False, live=True)
+        pre = self._pre_start(day)
+        _, fpath, journal = self._day_files(day)
+        store = SS.SessionStore(root, day, footprint_path=fpath, note=self.note)   # reads the saved minutes
+        if pre:
+            store._put = lambda *a, **k: None    # display only: nothing written back
+        bridge = self._new_bridge(journal, "LIVE")
+        profile = self._new_profile(strat)
+        profile.day = day
+        profile.source = "saved on this PC (offline)"
+        profile.set_history({d: cs for d in MP.cached_days()[-5:] if d < day for cs in [MP.load_day(d)] if cs})
+        until = min(feeds.now_ist().replace(second=0, microsecond=0), datetime.combine(day, dtime(15, 30)))
+        rep, last_ev = self._resume(gen, stop, strat, profile, bridge, store, until,
+                                    lambda need: ({}, ["offline: no backfill"]), "nowhere (offline)",
+                                    is_today=(day == feeds.today_ist()))
+        rep.problems.append(why)
+        self.resume_info = rep.info(None)
+        if self._mine(gen):
+            self.strat, self.bridge, self.profile, self.store = strat, bridge, profile, store
+        if last_ev is None:
+            raise RuntimeError(f"{why}. The saved session for {day} has no usable minutes.")
+        self._set_status(gen, "offline", f"saved data for {day} only")
+        while not stop.is_set():
+            self._publish(strat, last_ev, f"SAVED DATA {day} (offline)", gen, bridge, profile, update_bridge=False)
+            stop.wait(30)
+        self._set_status(gen, "stopped", "")
+
     # ---- simulator (practice / weekends)
-    def _run_sim(self, claude=False, speed=30.0, seed=None, gen=0, stop=None, **_):
+    def _run_sim(self, claude=False, speed=30.0, seed=None, gen=0, stop=None, start_at=None, stop_at=None, **_):
         try:
-            seed = seed if seed is not None else int(time.time()) % 1000
-            self.note(f"Simulated market, seed {seed}, {speed:g}x speed (a full day takes {375 / speed:.0f} min)")
-            feed = feeds.SimulatedFeed(self.cfg.strategy, seed=seed, day=feeds.today_ist())
+            day = feeds.today_ist()
+            seed = seed if seed is not None else default_sim_seed(day)
+            start_at = start_at or dtime(9, 15)
+            self.note(f"Simulated market, seed {seed}, {speed:g}x speed, starting at {start_at:%H:%M} "
+                      f"(a full day takes {375 / speed:.0f} min)")
+            feed = feeds.SimulatedFeed(self.cfg.strategy, seed=seed, day=day)
+            store = SS.SessionStore(os.path.join(self.data_dir, "session_SIM"), day, sub=f"seed_{seed}",
+                                    note=self.note)
             strat = self._new_strategy(claude, live="footprint_SIM")
-            bridge = self._new_bridge("data/trade_triggers_SIM.jsonl")     # practice journal kept separate
+            if strat.flow:
+                strat.flow.log_path = store.footprint_path
+            bridge = self._new_bridge(os.path.join(self.data_dir, "trade_triggers_SIM.jsonl"), f"SIM-{seed}")
+            bridge.contract = {"name": "Simulator Nifty futures", "key": f"SIM-{seed}", "expiry": None}
+            profile = self._new_profile(strat)
+            profile.load_simulated(feed.day, feed.prev_close, seed)
+            it = iter(feed)
+            start_dt = datetime.combine(day, start_at)
+            pending = None
+            rep = None
+            if start_dt > datetime.combine(day, dtime(9, 15)):
+                self._set_status(gen, "resuming")
+                self.resume_note = f"Resuming the simulated day: fast-forwarding 09:15-{start_at:%H:%M}..."
+                agg = R.MinuteAggregator(self.cfg.strategy.flow_bucket_points)
+                for ev in it:
+                    if stop.is_set():
+                        return
+                    if ev["ts"] >= start_dt:
+                        pending = ev
+                        break
+                    agg.add(ev)
+                sim_min = agg.finish()
+                rep, last_ev = self._resume(gen, stop, strat, profile, bridge, store, start_dt,
+                                            lambda need: ({t: sim_min[t] for t in need if t in sim_min}, []),
+                                            "the simulator")
+                if strat.flow:               # the buy/sell classifier carries on exactly where the fast-forward ended
+                    f = agg.flow
+                    strat.flow.prev_px, strat.flow.prev_bid, strat.flow.prev_ask = f.prev_px, f.prev_bid, f.prev_ask
+                    strat.flow.last_side = f.last_side
+                self.resume_info = rep.info(f"{start_at:%H:%M}")
+                if last_ev is not None:
+                    self._publish(strat, last_ev, f"SIMULATOR (seed {seed}, resumed)", gen, bridge, profile,
+                                  update_bridge=False)
             if self._mine(gen):
-                self.strat, self.bridge = strat, bridge
-            self._set_status(gen, "simulating")
-            for ev in feed:
-                if stop.is_set():
+                self.strat, self.bridge, self.profile, self.store = strat, bridge, profile, store
+            self._set_status(gen, "simulating", (f"resumed from 09:15, live from {start_at:%H:%M}" if rep else ""))
+            rec = _Recorder(store, strat, profile)
+            src = f"SIMULATOR (seed {seed}, {speed:g}x)"
+
+            def events():
+                if pending is not None:
+                    yield pending
+                yield from it
+
+            for ev in events():
+                if stop.is_set() or (stop_at is not None and ev["ts"] >= stop_at):
                     break
                 strat.on_event(ev)
+                self._tick_profile(profile, ev)
+                rec.after_event(strat, profile, ev, source="sim")
                 if self._mine(gen):
                     self.polls += 1
-                self._publish(strat, ev, f"SIMULATOR (seed {seed}, {speed:g}x)", gen, bridge)
+                self._publish(strat, ev, src, gen, bridge, profile)
                 stop.wait(feed.step / max(speed, 0.1))
+            store.flush(5.0)
             self._set_status(gen, "stopped" if stop.is_set() else "simulation finished")
         except Exception as e:
             if self._mine(gen):

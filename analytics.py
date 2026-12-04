@@ -47,6 +47,7 @@ class Leg:
 class Chain:
     spot: float
     strikes: Dict[int, Dict[str, Leg]] = field(default_factory=dict)   # strike -> {"CE": Leg, "PE": Leg}
+    estimated: bool = False      # True when rebuilt from 1-min option candles (no bid/ask; Greeks computed)
 
     def sorted_strikes(self) -> List[int]:
         return sorted(self.strikes)
@@ -157,6 +158,7 @@ class Candle:
     l: float
     c: float
     v: float = 0.0
+    pv: float = 0.0            # sum of price x volume inside the candle (lets a restart rebuild VWAP exactly)
 
 
 class CandleBuilder:
@@ -184,6 +186,7 @@ class CandleBuilder:
         c = self.cur
         c.h, c.l, c.c = max(c.h, price), min(c.l, price), price
         c.v += vol_delta
+        c.pv += price * vol_delta
         self.pv += price * vol_delta
         self.vol += vol_delta
         return closed          # the candle that just closed, if any

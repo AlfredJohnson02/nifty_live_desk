@@ -1,21 +1,33 @@
 """Feeds the Live Desk's data into the Trade Triggers engine (triggers.py) and packs its output for the page.
 
 The collector calls TriggerBridge.update(strat, ev) on every poll (Upstox live and the Simulator). The bridge
-  * builds CLOSED 5-min futures bars from the desk's 1-min candles (+ order-flow delta / CVD),
-    plus any 1-min candles backfilled from Upstox at start-up (so the opening range is complete),
+  * builds CLOSED 5-min futures bars from the desk's 1-min candles (+ order-flow delta / CVD). After a start or
+    restart the collector replays the whole day from 09:15 first (resume.py), so these candles start at 09:15,
   * keeps 15 minutes of option-chain history for PCR / OI changes,
   * maps the option chain into triggers.ChainContext (spot terms),
   * calls engine.on_snapshot() and returns a JSON-friendly dict that state.py puts in the live state.
-triggers.py itself is not changed.
 """
+import paths as P
 from collections import deque
 from datetime import datetime, timedelta, time as dtime, date
 from typing import Dict, List, Optional
 
+import os
+
 import analytics as A
+import paper_results as PR
 import triggers as T
 
-JOURNAL = "data/trade_triggers.jsonl"
+JOURNAL = P.data("trade_triggers.jsonl")
+
+
+def results_path_for(journal_path: Optional[str]) -> Optional[str]:
+    """data/trade_triggers.jsonl -> data/daily_results.csv; data/trade_triggers_SIM.jsonl -> data/daily_results_SIM.csv"""
+    if not journal_path:
+        return None
+    base = os.path.basename(journal_path)
+    suffix = base[len("trade_triggers"):-len(".jsonl")] if base.startswith("trade_triggers") else ""
+    return os.path.join(os.path.dirname(journal_path), f"daily_results{suffix}.csv")
 
 
 def _hhmm_to_dt(day: date, hhmm: str) -> datetime:
@@ -52,12 +64,20 @@ def value_area_from_candles(candles, bucket=5.0, pct=0.70):
 
 class TriggerBridge:
     def __init__(self, cfg: Optional[T.TriggerConfig] = None, journal_path: Optional[str] = JOURNAL,
-                 strike_step: int = 50, note=print):
+                 strike_step: int = 50, note=print, session_key: str = "LIVE", alert_cfg=None,
+                 results_path: Optional[str] = "auto"):
         self.cfg = cfg or T.TriggerConfig()
         self.note = note
         self.step = strike_step
         self.events: List[dict] = []                 # recent engine events, for page toasts
-        self.engine = T.TriggerEngine(self.cfg, journal_path=journal_path, on_signal=self._on_event)
+        self.replay = False                          # True during a catch-up: no events / toasts
+        self.alert_cfg = alert_cfg                   # config.AlertConfig: end-of-day email (ALERTS_DRY_RUN=0)
+        self.engine = T.TriggerEngine(self.cfg, journal_path=journal_path, on_signal=self._on_event,
+                                      results_path=results_path_for(journal_path) if results_path == "auto"
+                                      else results_path, on_day_end=self._on_day_end)
+        self.engine.session_key = session_key
+        self.contract: dict = {}                     # futures contract feeding the engine: name, key, expiry
+        self.day_summary: Optional[str] = None       # end-of-day text, shown on screen
         self.hist: deque = deque()                   # (ts, {(k, side): oi}, pcr, oi_by_side_near_atm)
         self.backfill: Dict[str, tuple] = {}         # "HH:MM" -> (o, h, l, c, v) from Upstox intraday API
         self.prev: dict = {}                         # prev_high / prev_low / prev_close / prev_vah / prev_val
@@ -66,25 +86,62 @@ class TriggerBridge:
         self.last_snap: Optional[T.Snapshot] = None
 
     # ------------------------------------------------------------------ engine callback
+    def set_replay(self, on: bool):
+        """Catch-up mode: signals found are marked origin REPLAY and raise no events (so no toasts)."""
+        self.replay = bool(on)
+        self.engine.origin = "REPLAY" if on else "LIVE"
+
+    def _on_day_end(self, rep: dict):
+        """After the 15:20 square-off: the summary on screen; one email if configured and ALERTS_DRY_RUN=0.
+        Never during a catch-up replay (a restart after hours rebuilds the day silently)."""
+        day = self.engine.day
+        self.day_summary = PR.summary_text(rep, day, self.engine.session_key)
+        if self.engine.journal_path:                 # archive the finished day for the History tab (never raises)
+            import history_store as HS
+            built = HS.archive_after_session(self.engine.journal_path, day)
+            if built:
+                self.note(f"Triggers: history archived for {', '.join(built)}")
+        self.note(f"Triggers: end of day {day}: net Rs {T.inr(rep['net'], sign=True)} from {rep['trades']} trades"
+                  + (f" (results row in {self.engine.results_path})" if self.engine.results_path else ""))
+        if self.replay:
+            return
+        a = self.alert_cfg
+        if a is None or a.dry_run or not (a.email_to and a.gmail_user and a.gmail_app_password):
+            return
+        try:
+            from alerts import Alerter
+            subject = (f"Paper-trading test {day}: NET Rs {T.inr(rep['net'], sign=True)} "
+                       f"({rep['trades']} trades, {rep['wins']}W/{rep['losses']}L)")
+            html = "<pre style='font-family:Consolas,monospace;font-size:13px'>" + self.day_summary + "</pre>"
+            Alerter(a, self.cfg.lot_size, quiet=True)._email(subject, self.day_summary, html)
+            self.note("Triggers: end-of-day summary emailed")
+        except Exception as e:
+            self.note(f"Triggers: end-of-day email failed ({e})")
+
     def _on_event(self, event: str, sig: T.Signal):
+        if self.replay:
+            return
         self.events.append({"event": event, "id": sig.id, "time": datetime.now().strftime("%H:%M:%S"),
                             "text": f"{event}: {sig.strategy} {'CE' if sig.direction == 'LONG' else 'PE'} "
                                     f"{sig.option or ''} [{sig.status}]"})
         self.events = self.events[-30:]
 
     # ------------------------------------------------------------------ start-up (Upstox only)
-    def load_upstox(self, feed, token):
-        """Previous-day levels and today's 1-min backfill from the Upstox candle APIs. Failures are non-fatal."""
+    def load_upstox(self, feed, token, day: Optional[date] = None):
+        """Previous-day levels from the Upstox candle API (today's minutes are restored / backfilled and replayed
+        by resume.py). day = the session being shown (default today). Failures are non-fatal."""
         import urllib.parse
         from feeds import http_json, today_ist
         hdr = {"Authorization": f"Bearer {token}"}
         key = urllib.parse.quote(feed.fut_key, safe="")
         self.fut_expiry = getattr(feed, "fut_expiry", None)
+        self.contract = {"name": getattr(feed, "fut_symbol", None) or feed.fut_key, "key": feed.fut_key,
+                         "expiry": self.fut_expiry.strftime("%d %b %Y") if self.fut_expiry else None}
         try:
             self.opt_expiry = date.fromisoformat(str(feed.expiry)[:10])
         except Exception:
             self.opt_expiry = None
-        today = today_ist()
+        today = day or today_ist()
         # previous trading day (1-min futures candles over the last 7 days, keep the latest date before today)
         try:
             url = (f"https://api.upstox.com/v2/historical-candle/{key}/1minute/"
@@ -103,18 +160,6 @@ class TriggerBridge:
                           f"L {self.prev['prev_low']:,.0f} VAH {va.get('vah')} VAL {va.get('val')}")
         except Exception as e:
             self.note(f"Triggers: previous-day candles unavailable ({e}); S6 and previous-day levels skipped")
-        # today's candles so far (if the app started after 09:15)
-        try:
-            url = f"https://api.upstox.com/v2/historical-candle/intraday/{key}/1minute"
-            rows = (http_json(url, headers=hdr, timeout=20).get("data") or {}).get("candles") or []
-            for r in rows:
-                if str(r[0])[:10] == today.isoformat():
-                    self.backfill[str(r[0])[11:16]] = (r[1], r[2], r[3], r[4], r[5] or 0)
-            if self.backfill:
-                self.note(f"Triggers: backfilled {len(self.backfill)} one-minute futures candles from "
-                          f"{min(self.backfill)}")
-        except Exception as e:
-            self.note(f"Triggers: intraday backfill unavailable ({e})")
 
     # ------------------------------------------------------------------ data mapping
     def _bars_5m(self, strat, now: datetime):
@@ -167,19 +212,22 @@ class TriggerBridge:
                 quotes[(k, s)] = T.OptionQuote(k, s, l.ltp, l.bid, l.ask, dl, l.theta, iv, l.oi,
                                                (oi.get((k, s), 0) - old[1].get((k, s), 0)) if old else None)
         cw, pw = A.oi_walls(ch, "CE", 1), A.oi_walls(ch, "PE", 1)
-        return T.ChainContext(spot=ch.spot, call_wall=cw[0][0] if cw else None, put_wall=pw[0][0] if pw else None,
+        return T.ChainContext(estimated=bool(getattr(ch, "estimated", False)),
+                              spot=ch.spot, call_wall=cw[0][0] if cw else None, put_wall=pw[0][0] if pw else None,
                               max_pain=A.max_pain(ch), pcr=pcr,
                               pcr_chg_15m=(pcr - old[2]) if (old and pcr is not None and old[2] is not None) else None,
                               oi_shift_15m=shift, is_expiry=(self.opt_expiry == now.date()), quotes=quotes)
 
     # ------------------------------------------------------------------ every poll
-    def update(self, strat, ev) -> dict:
+    def update(self, strat, ev, profile_levels=None, day_type=None) -> dict:
+        """profile_levels / day_type: optional Market Profile inputs (SPOT levels, converted inside the engine)."""
         now = ev["ts"]
         bars, vwap = self._bars_5m(strat, now)
         va = (strat.flow.value_area() if strat.flow else None) or {}
         snap = T.Snapshot(now=now, fut=ev["fut"], spot=ev["spot"], bars=bars, vwap=vwap,
                           poc=va.get("poc"), vah=va.get("vah"), val=va.get("val"),
-                          fut_expiry=self.fut_expiry, chain=self._chain_ctx(strat.chain, now), **self.prev)
+                          fut_expiry=self.fut_expiry, chain=self._chain_ctx(strat.chain, now),
+                          profile_levels=profile_levels, day_type=day_type, **self.prev)
         self.engine.on_snapshot(snap)
         self.last_snap = snap
         return self.pack(snap)
@@ -191,11 +239,17 @@ class TriggerBridge:
             d = g.to_json()
             d["card"] = e.trade_card(g)
             sigs.append(d)
-        act = None
-        if e.active:
-            act = e.active.to_json()
-            act["card"] = e.trade_card(e.active)
-            act["premium_now"] = e.premium_now(e.active, snap.fut)
+        opens = []
+        for g in e.open_trades[::-1]:                 # newest first
+            d = g.to_json()
+            d["card"] = e.trade_card(g)
+            bid, est = e.option_bid(g, snap)
+            d["premium_now"], d["premium_est"] = bid, est
+            if bid is not None and g.lots and g.fill_entry is not None:
+                d["pnl_now"] = round((bid - self.cfg.slippage_points - g.fill_entry) * g.lots * (g.lot_size or self.cfg.lot_size), 0)
+            d["live_pts"] = round((snap.fut - g.fut_entry) * (1 if g.direction == "LONG" else -1), 1)
+            opens.append(d)
+        act = opens[0] if opens else None             # backward compatibility: the most recent open trade
         ch = snap.chain
         walls = []
         if ch and e.basis.value is not None:
@@ -206,14 +260,47 @@ class TriggerBridge:
                 "basis": round(e.basis.value, 1) if e.basis.value is not None else None,
                 "basis_raw": round(e.basis.raw, 1) if e.basis.raw is not None else None,
                 "basis_warning": e.basis.warning,
-                "active": act, "signals": sigs,
+                "active": act, "open_trades": opens, "signals": sigs,
+                "summary_today": T.strategy_summary(sigs, self.cfg.disabled_strategies),
+                "report_today": PR.day_report(sigs, self.cfg, snap.now),
+                "day": str(e.day) if e.day else None, "session": e.session_key,
+                "results_csv": e.results_path, "day_summary": self.day_summary,
+                "contract": self.contract,
                 "levels": e.levels_table(snap) if e.basis.value is not None else [],
                 "walls": walls, "events": self.events[-30:], "journal": self.engine.journal_path,
                 "candles_5m": [{"t": f"{x.t:%H:%M}", "o": x.o, "h": x.h, "l": x.l, "c": x.c, "v": x.v}
                                for x in snap.bars],
                 "bars_5m": len(snap.bars), "backfilled": len(self.backfill),
-                "prev_day": bool(self.prev),
-                "config": {"rr_t1": self.cfg.rr_t1, "rr_t2": self.cfg.rr_t2,
-                           "max_trades": self.cfg.max_trades_per_day,
-                           "last_entry": self.cfg.no_entries_after.strftime("%H:%M"),
-                           "expiry_last_entry": self.cfg.expiry_no_entries_after.strftime("%H:%M")}}
+                "prev_day": bool(self.prev), "day_type": snap.day_type,
+                "config": config_dict(self.cfg)}
+
+
+def config_dict(cfg: T.TriggerConfig) -> dict:
+    """The settings the Trade Triggers tab displays."""
+    return {"rr_t1": cfg.rr_t1, "rr_t2": cfg.rr_t2, "use_t2": cfg.use_t2, "testing_mode": cfg.testing_mode,
+            "max_trades": cfg.eff("max_trades_per_day"), "max_capital": cfg.max_capital_per_day,
+            "capital_target": cfg.capital_target, "capital_buffer_max": cfg.capital_buffer_max,
+            "slippage_points": cfg.slippage_points, "disabled": list(cfg.disabled_strategies or ()),
+            "last_entry": cfg.entry_cutoff(False).strftime("%H:%M"),
+            "expiry_last_entry": cfg.entry_cutoff(True).strftime("%H:%M"),
+            "square_off": cfg.square_off_time().strftime("%H:%M"), "lot_size": cfg.lot_size}
+
+
+def toast_groups(signals: List[dict], seen: set, now_hhmm: Optional[str] = None, max_age_min: int = 15) -> Dict[str, list]:
+    """New signals to announce, grouped by candle time ("HH:MM" -> [signal, ...]), oldest first. Marks every
+    signal as seen. Signals found on catch-up (origin REPLAY), restored ones older than max_age_min, and anything
+    already seen never raise a toast."""
+    out: Dict[str, list] = {}
+    for g in signals[::-1]:                          # signals arrive newest first
+        if g["id"] in seen:
+            continue
+        seen.add(g["id"])
+        if g.get("origin", "LIVE") != "LIVE":
+            continue
+        hhmm = g["created"][11:16]
+        if now_hhmm:
+            age = (int(now_hhmm[:2]) * 60 + int(now_hhmm[3:5])) - (int(hhmm[:2]) * 60 + int(hhmm[3:5]))
+            if age > max_age_min:
+                continue
+        out.setdefault(hhmm, []).append(g)
+    return out

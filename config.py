@@ -1,19 +1,26 @@
 """Settings for the Nifty options assistant. Change the numbers here, not in the code."""
 from dataclasses import dataclass, field
+from typing import Optional
 import os
+
+# TESTING MODE (data-gathering phase): no daily limits, entries until 15:00, square-off 15:20.
+# Switch back to the normal limits with:  setx TESTING_MODE 0   (then restart the app). Default: on.
+TESTING_MODE = os.getenv("TESTING_MODE", "1") == "1"
 
 
 @dataclass
 class StrategyConfig:
+    testing_mode: bool = TESTING_MODE
+
     # --- Session timing (IST) ---
     opening_range_minutes: int = 15        # 09:15-09:30 builds the opening range
-    no_new_entries_after: str = "14:45"
-    square_off_at: str = "15:15"
-    cooldown_minutes: int = 10             # wait after an exit before the next entry
+    no_new_entries_after: str = "15:00" if TESTING_MODE else "14:45"
+    square_off_at: str = "15:20" if TESTING_MODE else "15:15"
+    cooldown_minutes: int = 0 if TESTING_MODE else 10      # wait after an exit before the next entry
 
-    # --- Daily limits ---
-    max_trades_per_day: int = 3
-    stop_after_losses: int = 2
+    # --- Daily limits (None = no limit) ---
+    max_trades_per_day: Optional[int] = None if TESTING_MODE else 3
+    stop_after_losses: Optional[int] = None if TESTING_MODE else 2
 
     # --- Entry confirmations (breakout is mandatory; need N of the others) ---
     min_confirmations: int = 2             # out of: VWAP, volume, OI shift, order-book imbalance
@@ -44,7 +51,7 @@ class StrategyConfig:
 
     # --- Market constants ---
     strike_step: int = 50
-    lot_size: int = 65                     # check NSE's current Nifty lot size before live use
+    lot_size: int = 65                     # NSE Nifty lot size: 65 from Jan 2026 (was 75); recheck NSE circulars
     risk_free_rate: float = 0.065
     dividend_yield: float = 0.012
 

@@ -271,6 +271,19 @@ class UpstoxFeed:
         self.expiry = expiry or self._nearest_expiry()
         self.fut_key = self._nearest_future_key()
         self.prev_vol = None
+        self.opt_keys = {}                     # (strike, "CE"/"PE") -> Upstox instrument key (seen in the chain)
+
+    def option_keys(self):
+        """{(strike, side): instrument_key} for every strike of the current expiry (Upstox /option/contract),
+        merged with the keys seen in the live chain. Used to backfill option candles after a restart."""
+        out = dict(self.opt_keys)
+        try:
+            for d in self._get("/option/contract", instrument_key=self.INDEX_KEY, expiry_date=self.expiry) or []:
+                if d.get("instrument_type") in ("CE", "PE") and d.get("instrument_key"):
+                    out[(int(float(d["strike_price"])), d["instrument_type"])] = d["instrument_key"]
+        except Exception:
+            pass
+        return out
 
     def _get(self, path, **params):
         import urllib.parse
@@ -286,20 +299,35 @@ class UpstoxFeed:
         return exps[0]
 
     def _nearest_future_key(self):
+        """The NEAREST monthly Nifty futures contract that has not expired (compared by India date: the expiring
+        contract stays selected until its expiry day ends). Sets fut_expiry (15:30 IST), fut_symbol and fut_notes."""
         import gzip, json, urllib.request
         req = urllib.request.Request(self.INSTRUMENTS_URL, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r:
             rows = json.loads(gzip.decompress(r.read()))
-        now_ms = datetime.now().timestamp() * 1000
+        return self._pick_future(rows, today_ist())
+
+    def _pick_future(self, rows, today):
+        def exp_date(x):
+            try:
+                return datetime.fromtimestamp(int(x["expiry"]) / 1000, IST).date()
+            except Exception:
+                return None
         futs = [x for x in rows if x.get("segment") == "NSE_FO" and x.get("instrument_type") == "FUT"
-                and (x.get("underlying_symbol") == "NIFTY" or x.get("name") == "NIFTY")
-                and (x.get("expiry") or 0) >= now_ms - 86_400_000]
-        best = min(futs, key=lambda x: x["expiry"])
-        try:      # expiry (epoch ms) -> India date at 15:30, for the trade-trigger basis check
-            d = datetime.fromtimestamp(best["expiry"] / 1000, IST).date()
-            self.fut_expiry = datetime.combine(d, datetime.min.time()).replace(hour=15, minute=30)
-        except Exception:
-            self.fut_expiry = None
+                and (x.get("underlying_symbol") == "NIFTY" or x.get("name") == "NIFTY"
+                     or str(x.get("trading_symbol", "")).upper().startswith("NIFTY FUT"))
+                and x.get("underlying_key", "NSE_INDEX|Nifty 50") == "NSE_INDEX|Nifty 50"
+                and exp_date(x) is not None and exp_date(x) >= today]
+        if not futs:
+            raise RuntimeError("no live Nifty futures contract in the Upstox instrument list")
+        futs.sort(key=exp_date)
+        best = futs[0]
+        d = exp_date(best)
+        self.fut_expiry = datetime.combine(d, datetime.min.time()).replace(hour=15, minute=30)
+        self.fut_symbol = best.get("trading_symbol") or best.get("tradingsymbol") or best["instrument_key"]
+        self.fut_notes = [f"Futures contract: {self.fut_symbol} ({best['instrument_key']}), expiry {d:%a %d %b %Y}; "
+                          "candidates: " + ", ".join(f"{x.get('trading_symbol') or x['instrument_key']} "
+                                                     f"{exp_date(x):%d %b}" for x in futs[:3])]
         return best["instrument_key"]
 
     @staticmethod
@@ -329,6 +357,10 @@ class UpstoxFeed:
                 continue
             chain.strikes[k] = {"CE": self._leg(r.get("call_options", {}), "CE", k),
                                 "PE": self._leg(r.get("put_options", {}), "PE", k)}
+            for side, part in (("CE", "call_options"), ("PE", "put_options")):
+                ik = (r.get(part) or {}).get("instrument_key")
+                if ik:
+                    self.opt_keys[(k, side)] = ik
         vol = fq.get("volume") or 0
         dv = 0 if self.prev_vol is None else max(0, vol - self.prev_vol)
         self.prev_vol = vol
@@ -339,7 +371,7 @@ class UpstoxFeed:
                 "fut_bid": fbid, "fut_ask": fask,
                 "fut_vwap_exchange": fq.get("average_price"), "fut_close": (fq.get("ohlc") or {}).get("close"),
                 "fut_buy_qty": fq.get("total_buy_quantity"), "fut_sell_qty": fq.get("total_sell_quantity"),
-                "fut_depth": fq.get("depth"), "pcr_upstox": rows[0].get("pcr") if rows else None, "chain": chain}
+                "fut_oi": fq.get("oi"), "fut_depth": fq.get("depth"), "pcr_upstox": rows[0].get("pcr") if rows else None, "chain": chain}
 
     def __iter__(self):
         import time

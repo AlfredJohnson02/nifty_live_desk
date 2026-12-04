@@ -11,6 +11,7 @@ Per 1-minute bar it keeps: buy/sell volume at each price bucket, delta, cumulati
 stacked imbalances, absorption and delta divergence. Every closed bar is appended to
 data/footprint_YYYY-MM-DD.csv for later study in Excel/pandas.
 """
+import paths as P
 import csv
 import os
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ class FlowBar:
     sell: float = 0.0
     levels: Dict[float, List[float]] = field(default_factory=dict)   # bucket price -> [buy_vol, sell_vol]
     cvd_end: float = 0.0
+    estimated: bool = False                      # True = estimated from a 1-min candle (desk was off), see below
 
     @property
     def vol(self):
@@ -49,7 +51,7 @@ class FlowBar:
 
 
 class OrderFlow:
-    def __init__(self, bucket_points=5.0, imbalance_ratio=3.0, min_level_vol=0.0, log_dir="data", day=None):
+    def __init__(self, bucket_points=5.0, imbalance_ratio=3.0, min_level_vol=0.0, log_dir=P.DATA_DIR, day=None):
         self.bucket = bucket_points
         self.ratio = imbalance_ratio
         self.min_level_vol = min_level_vol
@@ -221,9 +223,50 @@ class OrderFlow:
                 w = csv.writer(f)
                 if new:
                     w.writerow(["bar", "open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "delta",
-                                "delta_pct", "cvd", "poc", "levels(price:buy/sell)"])
+                                "delta_pct", "cvd", "poc", "levels(price:buy/sell)", "estimated"])
                 w.writerow([bar.start, bar.o, bar.h, bar.l, bar.c, round(bar.vol), round(bar.buy), round(bar.sell),
                             round(bar.delta), round(bar.delta_pct, 1), round(bar.cvd_end), bar.poc,
-                            " ".join(f"{p:.0f}:{v[0]:.0f}/{v[1]:.0f}" for p, v in sorted(bar.levels.items()))])
+                            " ".join(f"{p:.0f}:{v[0]:.0f}/{v[1]:.0f}" for p, v in sorted(bar.levels.items())),
+                            1 if bar.estimated else 0])
         except OSError:
             pass
+
+
+def estimate_from_candle(start, o, h, l, c, vol, prev_cvd=0.0, bucket=5.0) -> FlowBar:
+    """Order flow for a minute the desk did not see (only its candle is known). Candles don't show the aggressor
+    side, so this is an ESTIMATE: delta = volume x (2 x (close - low) / (high - low) - 1), 0 if high == low, and
+    the whole volume sits in the close-price bucket. The bar is flagged estimated=True."""
+    vol = float(vol or 0.0)
+    delta = vol * (2 * (c - l) / (h - l) - 1) if h > l else 0.0
+    buy, sell = (vol + delta) / 2, (vol - delta) / 2
+    lvl = round(c / bucket) * bucket
+    return FlowBar(start, o, h, l, c, buy=buy, sell=sell, levels={lvl: [buy, sell]} if vol else {},
+                   cvd_end=prev_cvd + delta, estimated=True)
+
+
+def load_footprint_csv(path) -> Dict[str, FlowBar]:
+    """Bars saved by OrderFlow._log, keyed "HH:MM" (first copy wins). Older files have no "estimated" column."""
+    out: Dict[str, FlowBar] = {}
+    if not path or not os.path.exists(path):
+        return out
+    try:
+        with open(path, newline="") as f:
+            rows = csv.reader(f)
+            next(rows, None)
+            for r in rows:
+                try:
+                    if len(r) < 13 or r[0] in out:
+                        continue
+                    levels = {}
+                    for cell in (r[12] or "").split():
+                        p, bs = cell.split(":")
+                        b, s = bs.split("/")
+                        levels[float(p)] = [float(b), float(s)]
+                    out[r[0]] = FlowBar(r[0], float(r[1]), float(r[2]), float(r[3]), float(r[4]),
+                                        buy=float(r[6]), sell=float(r[7]), levels=levels, cvd_end=float(r[10]),
+                                        estimated=len(r) > 13 and r[13].strip() in ("1", "True", "true"))
+                except (ValueError, IndexError):
+                    continue
+    except OSError:
+        pass
+    return out

@@ -3,6 +3,7 @@
 The collector (main.py live / sim / upstox-check) calls publish() after each poll. The dashboard only reads
 this file, so any number of browser tabs can watch without extra API calls.
 """
+import paths as P
 import json
 import os
 import time
@@ -10,7 +11,7 @@ from datetime import datetime
 
 import insights as I
 
-STATE_PATH = os.path.join("data", "live_state.json")
+STATE_PATH = P.data("live_state.json")
 
 
 def build(strat, ev, cfg, source, alerter=None, prev_close=None):
@@ -39,10 +40,7 @@ def build(strat, ev, cfg, source, alerter=None, prev_close=None):
             "cvd": round(fl.cvd) if fl else None,
             "value_area": fl.value_area() if fl else None,
             "divergence": fl.divergence() if fl else None,
-            "bars": [{"t": b.start, "o": b.o, "h": b.h, "l": b.l, "c": b.c, "buy": round(b.buy), "sell": round(b.sell),
-                      "delta": round(b.delta), "delta_pct": round(b.delta_pct, 1), "cvd": round(b.cvd_end if b is not fl.cur else fl.cvd),
-                      "poc": b.poc, "levels": {str(p): [round(v[0]), round(v[1])] for p, v in b.levels.items()}}
-                     for b in flow_bars],
+            "bars": flow_bar_rows(fl, flow_bars, ev["ts"].strftime("%Y-%m-%d")),
             "profile": {str(p): [round(v[0]), round(v[1])] for p, v in fl.session_profile().items()} if fl else {},
         },
         "open_trade": _trade(strat.open, ch, cfg) if strat.open else None,
@@ -54,6 +52,16 @@ def build(strat, ev, cfg, source, alerter=None, prev_close=None):
                    "trades_today": len(strat.trades), "losses": strat.losses},
     }
     return st
+
+
+def flow_bar_rows(fl, flow_bars, day):
+    """The order-flow bars as published in the state: d = the session's India date, f = the forming (current) bar."""
+    return [{"t": b.start, "o": b.o, "h": b.h, "l": b.l, "c": b.c, "buy": round(b.buy), "sell": round(b.sell),
+             "delta": round(b.delta), "delta_pct": round(b.delta_pct, 1),
+             "cvd": round(b.cvd_end if b is not fl.cur else fl.cvd),
+             "poc": b.poc, "est": bool(getattr(b, "estimated", False)), "d": day, "f": b is fl.cur,
+             "levels": {str(p): [round(v[0]), round(v[1])] for p, v in b.levels.items()}}
+            for b in flow_bars]
 
 
 def _trade(t, chain, cfg):

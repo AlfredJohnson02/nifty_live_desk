@@ -8,6 +8,8 @@ Rule set (options BUYER, intraday, 2-3 trades/day). A starting template to backt
   5. SL from the breakout candle, translated to premium via delta, clamped to 8-30% of premium.
      Target = 2R. At +1R move SL to entry, then trail under each completed 5-min candle low of the option.
   6. Max 3 trades, stop after 2 losses, 10-min cooldown, no entries after 14:45, square off 15:15.
+     TESTING_MODE (config.py, default on): no trade/loss limits, no cooldown, entries until 15:00,
+     square off 15:20.
 """
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -173,6 +175,30 @@ class LiveStrategy:
         self.losses = 0
         self.chain: Optional[A.Chain] = None
         self.fut_imbalance = None
+        self.replaying = False                 # True during a catch-up replay: no Claude calls (alerter is muted too)
+
+    # ---- catch-up: one whole CLOSED minute at a time (restored or backfilled), same logic as on_event ----
+    def replay_bar(self, ev, candle: A.Candle, flow_bar=None):
+        """ev = event at the candle's CLOSE time; candle = the closed 1-min futures candle (with pv for VWAP);
+        flow_bar = its order-flow bar (saved, simulated or estimated). Mirrors on_event when a minute closes."""
+        ts = ev["ts"]
+        self.ev = ev
+        self.chain = ev.get("chain") or self.chain
+        if self.fut.cur is not None:                 # a partly built minute (should not happen during catch-up)
+            self.fut.candles.append(self.fut.cur)
+            self.fut.cur = None
+        self.fut.candles.append(candle)
+        self.fut.pv += candle.pv
+        self.fut.vol += candle.v
+        if self.flow and flow_bar is not None:
+            self.flow.cur = None
+            self.flow.bars.append(flow_bar)
+            self.flow.cvd = flow_bar.cvd_end
+            self.flow.prev_px = candle.c
+            self.flow_bar = flow_bar
+        if self.open and self.chain:
+            self._manage(ts)
+        self._on_bar(ts, candle)
 
     # ---- called on every event ----
     def on_event(self, ev):
@@ -261,7 +287,7 @@ class LiveStrategy:
                        f"spread {leg.spread_pct or 0:.2f}%")
         plan = TradePlan(direction, side, k, self.symbol_fmt(k, side), round(entry, 2), sl, tgt,
                          bar.c, u_stop, leg.delta, reasons, ts)
-        if self.analyst:                                   # Claude confirms, adjusts or vetoes the rule signal
+        if self.analyst and not self.replaying:            # Claude confirms, adjusts or vetoes the rule signal
             plan = self._ask_claude(ts, "rules engine signal", plan)
             if plan is None:
                 return
@@ -271,7 +297,9 @@ class LiveStrategy:
     def _can_enter(self, ts):
         if self.open or self.or_high is None:
             return False
-        if len(self.trades) >= self.cfg.max_trades_per_day or self.losses >= self.cfg.stop_after_losses:
+        if self.cfg.max_trades_per_day is not None and len(self.trades) >= self.cfg.max_trades_per_day:
+            return False
+        if self.cfg.stop_after_losses is not None and self.losses >= self.cfg.stop_after_losses:
             return False
         if _hm(ts) >= self.cfg.no_new_entries_after:
             return False
@@ -286,7 +314,7 @@ class LiveStrategy:
 
     def _maybe_review(self, ts):
         """Every N minutes while flat, let Claude scan for a setup the rules missed."""
-        if not self.analyst or not self.review_every_min:
+        if not self.analyst or not self.review_every_min or self.replaying:
             return
         if self.last_review and (ts - self.last_review).total_seconds() < self.review_every_min * 60:
             return

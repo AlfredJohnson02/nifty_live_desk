@@ -13,3 +13,8 @@ __pycache__/
 data/
 claude_log.jsonl
 *.jsonl
+
+
+
+# Backups made by reset_history.py (private trading data)
+backups/

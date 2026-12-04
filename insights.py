@@ -177,8 +177,9 @@ def suggestion(strat, ev, cfg, chk, cands):
     if ls == ss and not (chk["LONG_breakout"] or chk["SHORT_breakout"]):
         return {"action": "WAIT", "reasons": ["Signals are balanced; no side has the edge."]}
     if not strat._can_enter(ev["ts"]) and strat.or_high is not None:
-        why = ("daily limits reached" if len(strat.trades) >= cfg.max_trades_per_day or
-               strat.losses >= cfg.stop_after_losses else "outside entry window / cooldown")
+        why = ("daily limits reached" if (cfg.max_trades_per_day is not None and len(strat.trades) >= cfg.max_trades_per_day) or
+               (cfg.stop_after_losses is not None and strat.losses >= cfg.stop_after_losses)
+               else "outside entry window / cooldown")
         return {"action": "WAIT", "reasons": [f"No new entries: {why}."]}
     best = cands.get(side, [None])[0] if cands.get(side) else None
     direction = "LONG" if side == "CE" else "SHORT"
