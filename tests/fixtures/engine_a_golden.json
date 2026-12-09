@@ -1,0 +1,1618 @@
+{
+ "11|2026-12-02|live": {
+  "trades": [
+   {
+    "opened": "09:34:00",
+    "symbol": "NIFTY 25800 PE",
+    "side": "PE",
+    "strike": 25800,
+    "entry": 130.35,
+    "sl": 136.7,
+    "target": 151.21,
+    "status": "TARGET",
+    "exit": 153.5,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,807.2 broke opening range low 25,812.3",
+     "price below VWAP 25,862.2",
+     "OI shift near ATM -4,944,060 (call writing)",
+     "order book buy/sell qty 0.58",
+     "warning: CVD divergence BULLISH",
+     "25800 PE: delta -0.56, IV 13.5%, spread 0.38%"
+    ]
+   },
+   {
+    "opened": "10:20:00",
+    "symbol": "NIFTY 25800 PE",
+    "side": "PE",
+    "strike": 25800,
+    "entry": 127.2,
+    "sl": 116.34,
+    "target": 148.91,
+    "status": "STOPPED",
+    "exit": 115.75,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,810.7 broke opening range low 25,812.3",
+     "OI shift near ATM -2,351,466 (call writing)",
+     "order flow: breakout-bar delta -40%, CVD -76,776",
+     "25800 PE: delta -0.55, IV 13.5%, spread 0.55%"
+    ]
+   },
+   {
+    "opened": "10:41:00",
+    "symbol": "NIFTY 25850 CE",
+    "side": "CE",
+    "strike": 25850,
+    "entry": 130.1,
+    "sl": 130.1,
+    "target": 150.92,
+    "status": "TARGET",
+    "exit": 151.85,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,945.2 broke opening range high 25,933.8",
+     "price above VWAP 25,809.1",
+     "OI shift near ATM +4,570,881 (put writing)",
+     "order book buy/sell qty 1.82",
+     "order flow: breakout-bar delta +45%, CVD +219,685",
+     "25850 CE: delta +0.56, IV 13.6%, spread 0.39%"
+    ]
+   },
+   {
+    "opened": "13:51:00",
+    "symbol": "NIFTY 25800 PE",
+    "side": "PE",
+    "strike": 25800,
+    "entry": 136.15,
+    "sl": 136.15,
+    "target": 157.93,
+    "status": "TARGET",
+    "exit": 160.45,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,794.4 broke opening range low 25,812.3",
+     "price below VWAP 26,048.8",
+     "volume 2.0x average",
+     "order book buy/sell qty 0.70",
+     "order flow: breakout-bar delta -86%, CVD +275,027",
+     "25800 PE: delta -0.59, IV 13.5%, spread 0.22%"
+    ]
+   }
+  ],
+  "alerts": [
+   [
+    "ENTRY",
+    "09:34:00",
+    "NIFTY 25800 PE",
+    119.92
+   ],
+   [
+    "SL_MOVED",
+    "09:34:45",
+    "NIFTY 25800 PE",
+    130.35
+   ],
+   [
+    "SL_MOVED",
+    "09:35:00",
+    "NIFTY 25800 PE",
+    136.7
+   ],
+   [
+    "EXIT",
+    "09:35:30",
+    "NIFTY 25800 PE",
+    136.7
+   ],
+   [
+    "ENTRY",
+    "10:20:00",
+    "NIFTY 25800 PE",
+    116.34
+   ],
+   [
+    "EXIT",
+    "10:24:00",
+    "NIFTY 25800 PE",
+    116.34
+   ],
+   [
+    "ENTRY",
+    "10:41:00",
+    "NIFTY 25850 CE",
+    119.69
+   ],
+   [
+    "SL_MOVED",
+    "10:44:00",
+    "NIFTY 25850 CE",
+    130.1
+   ],
+   [
+    "EXIT",
+    "10:44:30",
+    "NIFTY 25850 CE",
+    130.1
+   ],
+   [
+    "ENTRY",
+    "13:51:00",
+    "NIFTY 25800 PE",
+    125.26
+   ],
+   [
+    "SL_MOVED",
+    "13:52:00",
+    "NIFTY 25800 PE",
+    136.15
+   ],
+   [
+    "EXIT",
+    "13:54:30",
+    "NIFTY 25800 PE",
+    136.15
+   ]
+  ],
+  "losses": 1
+ },
+ "11|2026-12-02|replay": {
+  "trades": [
+   {
+    "opened": "09:34:00",
+    "symbol": "NIFTY 25800 PE",
+    "side": "PE",
+    "strike": 25800,
+    "entry": 132.85,
+    "sl": 132.85,
+    "target": 154.11,
+    "status": "TARGET",
+    "exit": 160.15,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,807.2 broke opening range low 25,812.3",
+     "price below VWAP 25,862.9",
+     "OI shift near ATM -4,878,374 (call writing)",
+     "warning: CVD divergence BULLISH",
+     "25800 PE: delta -0.56, IV 13.5%, spread 0.53%"
+    ]
+   },
+   {
+    "opened": "10:20:00",
+    "symbol": "NIFTY 25800 PE",
+    "side": "PE",
+    "strike": 25800,
+    "entry": 130.05,
+    "sl": 119.05,
+    "target": 152.06,
+    "status": "STOPPED",
+    "exit": 118.15,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,810.7 broke opening range low 25,812.3",
+     "OI shift near ATM -2,416,588 (call writing)",
+     "order flow: breakout-bar delta -40%, CVD -87,742",
+     "25800 PE: delta -0.56, IV 13.5%, spread 0.23%"
+    ]
+   },
+   {
+    "opened": "10:41:00",
+    "symbol": "NIFTY 25850 CE",
+    "side": "CE",
+    "strike": 25850,
+    "entry": 132.75,
+    "sl": 132.75,
+    "target": 153.99,
+    "status": "TARGET",
+    "exit": 156.0,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,945.2 broke opening range high 25,933.8",
+     "price above VWAP 25,808.9",
+     "OI shift near ATM +4,470,560 (put writing)",
+     "order flow: breakout-bar delta +45%, CVD +227,278",
+     "25850 CE: delta +0.57, IV 13.7%, spread 0.23%"
+    ]
+   },
+   {
+    "opened": "13:51:00",
+    "symbol": "NIFTY 25800 PE",
+    "side": "PE",
+    "strike": 25800,
+    "entry": 136.3,
+    "sl": 145.55,
+    "target": 158.11,
+    "status": "TARGET",
+    "exit": 161.15,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,794.4 broke opening range low 25,812.3",
+     "price below VWAP 26,049.0",
+     "volume 2.0x average",
+     "order flow: breakout-bar delta -86%, CVD +285,714",
+     "25800 PE: delta -0.59, IV 13.5%, spread 0.59%"
+    ]
+   }
+  ],
+  "alerts": [
+   [
+    "ENTRY",
+    "09:34:00",
+    "NIFTY 25800 PE",
+    122.22
+   ],
+   [
+    "SL_MOVED",
+    "09:36:00",
+    "NIFTY 25800 PE",
+    132.85
+   ],
+   [
+    "EXIT",
+    "09:36:00",
+    "NIFTY 25800 PE",
+    132.85
+   ],
+   [
+    "ENTRY",
+    "10:20:00",
+    "NIFTY 25800 PE",
+    119.05
+   ],
+   [
+    "EXIT",
+    "10:24:00",
+    "NIFTY 25800 PE",
+    119.05
+   ],
+   [
+    "ENTRY",
+    "10:41:00",
+    "NIFTY 25850 CE",
+    122.13
+   ],
+   [
+    "SL_MOVED",
+    "10:45:00",
+    "NIFTY 25850 CE",
+    132.75
+   ],
+   [
+    "EXIT",
+    "10:49:00",
+    "NIFTY 25850 CE",
+    132.75
+   ],
+   [
+    "ENTRY",
+    "13:51:00",
+    "NIFTY 25800 PE",
+    125.4
+   ],
+   [
+    "SL_MOVED",
+    "13:53:00",
+    "NIFTY 25800 PE",
+    136.3
+   ],
+   [
+    "SL_MOVED",
+    "13:55:00",
+    "NIFTY 25800 PE",
+    145.55
+   ],
+   [
+    "EXIT",
+    "13:55:00",
+    "NIFTY 25800 PE",
+    145.55
+   ]
+  ],
+  "losses": 1
+ },
+ "7|2026-12-04|live": {
+  "trades": [
+   {
+    "opened": "09:31:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 118.05,
+    "sl": 118.05,
+    "target": 136.94,
+    "status": "TARGET",
+    "exit": 139.0,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,019.5 broke opening range high 26,019.5",
+     "price above VWAP 25,980.4",
+     "OI shift near ATM +4,009,916 (put writing)",
+     "order flow: breakout-bar delta +55%, CVD +225,736",
+     "25950 CE: delta +0.52, IV 13.5%, spread 0.34%"
+    ]
+   },
+   {
+    "opened": "10:03:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 117.55,
+    "sl": 117.55,
+    "target": 136.36,
+    "status": "TARGET",
+    "exit": 137.75,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,935.1 broke opening range low 25,937.1",
+     "price below VWAP 26,023.1",
+     "order book buy/sell qty 0.53",
+     "order flow: breakout-bar delta -23%, CVD +111,837",
+     "25900 PE: delta -0.52, IV 13.5%, spread 0.60%"
+    ]
+   },
+   {
+    "opened": "11:35:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 118.6,
+    "sl": 120.1,
+    "target": 137.58,
+    "status": "STOPPED",
+    "exit": 119.2,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,030.1 broke opening range high 26,019.5",
+     "price above VWAP 25,915.0",
+     "OI shift near ATM +9,220,802 (put writing)",
+     "order book buy/sell qty 2.01",
+     "order flow: breakout-bar delta +55%, CVD +212,435",
+     "25950 CE: delta +0.53, IV 13.6%, spread 0.42%"
+    ]
+   },
+   {
+    "opened": "11:48:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 128.9,
+    "sl": 128.9,
+    "target": 149.52,
+    "status": "TARGET",
+    "exit": 149.8,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,918.9 broke opening range low 25,937.1",
+     "price below VWAP 25,921.9",
+     "order book buy/sell qty 0.75",
+     "order flow: breakout-bar delta -100%, CVD +5,521",
+     "25900 PE: delta -0.56, IV 13.5%, spread 0.39%"
+    ]
+   },
+   {
+    "opened": "12:11:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 124.0,
+    "sl": 124.35,
+    "target": 147.59,
+    "status": "TARGET",
+    "exit": 150.2,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,022.2 broke opening range high 26,019.5",
+     "price above VWAP 25,921.2",
+     "OI shift near ATM +9,994,052 (put writing)",
+     "order book buy/sell qty 2.43",
+     "order flow: breakout-bar delta +100%, CVD +433,353",
+     "25950 CE: delta +0.55, IV 13.6%, spread 0.24%"
+    ]
+   },
+   {
+    "opened": "12:40:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 121.5,
+    "sl": 121.5,
+    "target": 140.94,
+    "status": "TARGET",
+    "exit": 141.45,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,934.5 broke opening range low 25,937.1",
+     "price below VWAP 25,936.0",
+     "order book buy/sell qty 0.75",
+     "warning: CVD divergence BULLISH",
+     "25900 PE: delta -0.54, IV 13.5%, spread 0.25%"
+    ]
+   },
+   {
+    "opened": "13:16:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 121.0,
+    "sl": 123.4,
+    "target": 140.36,
+    "status": "STOPPED",
+    "exit": 122.05,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,023.7 broke opening range high 26,019.5",
+     "price above VWAP 25,930.9",
+     "volume 1.4x average",
+     "OI shift near ATM +9,762,373 (put writing)",
+     "order book buy/sell qty 1.90",
+     "order flow: breakout-bar delta +41%, CVD +555,758",
+     "25950 CE: delta +0.54, IV 13.6%, spread 0.25%"
+    ]
+   },
+   {
+    "opened": "13:25:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 119.9,
+    "sl": 119.9,
+    "target": 139.08,
+    "status": "TARGET",
+    "exit": 140.0,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,031.5 broke opening range high 26,019.5",
+     "price above VWAP 25,934.7",
+     "OI shift near ATM +12,159,802 (put writing)",
+     "order book buy/sell qty 2.16",
+     "order flow: breakout-bar delta +59%, CVD +571,513",
+     "25950 CE: delta +0.54, IV 13.6%, spread 0.59%"
+    ]
+   }
+  ],
+  "alerts": [
+   [
+    "ENTRY",
+    "09:31:00",
+    "NIFTY 25950 CE",
+    108.61
+   ],
+   [
+    "SL_MOVED",
+    "09:32:15",
+    "NIFTY 25950 CE",
+    118.05
+   ],
+   [
+    "EXIT",
+    "09:33:15",
+    "NIFTY 25950 CE",
+    118.05
+   ],
+   [
+    "ENTRY",
+    "10:03:00",
+    "NIFTY 25900 PE",
+    108.15
+   ],
+   [
+    "SL_MOVED",
+    "10:07:15",
+    "NIFTY 25900 PE",
+    117.55
+   ],
+   [
+    "EXIT",
+    "10:09:15",
+    "NIFTY 25900 PE",
+    117.55
+   ],
+   [
+    "ENTRY",
+    "11:35:00",
+    "NIFTY 25950 CE",
+    109.11
+   ],
+   [
+    "SL_MOVED",
+    "11:35:45",
+    "NIFTY 25950 CE",
+    118.6
+   ],
+   [
+    "SL_MOVED",
+    "11:40:00",
+    "NIFTY 25950 CE",
+    120.1
+   ],
+   [
+    "EXIT",
+    "11:41:30",
+    "NIFTY 25950 CE",
+    120.1
+   ],
+   [
+    "ENTRY",
+    "11:48:00",
+    "NIFTY 25900 PE",
+    118.59
+   ],
+   [
+    "SL_MOVED",
+    "11:53:30",
+    "NIFTY 25900 PE",
+    128.9
+   ],
+   [
+    "EXIT",
+    "11:58:45",
+    "NIFTY 25900 PE",
+    128.9
+   ],
+   [
+    "ENTRY",
+    "12:11:00",
+    "NIFTY 25950 CE",
+    112.2
+   ],
+   [
+    "SL_MOVED",
+    "12:13:15",
+    "NIFTY 25950 CE",
+    124.0
+   ],
+   [
+    "SL_MOVED",
+    "12:15:00",
+    "NIFTY 25950 CE",
+    124.35
+   ],
+   [
+    "EXIT",
+    "12:16:30",
+    "NIFTY 25950 CE",
+    124.35
+   ],
+   [
+    "ENTRY",
+    "12:40:00",
+    "NIFTY 25900 PE",
+    111.78
+   ],
+   [
+    "SL_MOVED",
+    "12:43:00",
+    "NIFTY 25900 PE",
+    121.5
+   ],
+   [
+    "EXIT",
+    "12:45:15",
+    "NIFTY 25900 PE",
+    121.5
+   ],
+   [
+    "ENTRY",
+    "13:16:00",
+    "NIFTY 25950 CE",
+    111.32
+   ],
+   [
+    "SL_MOVED",
+    "13:17:45",
+    "NIFTY 25950 CE",
+    121.0
+   ],
+   [
+    "SL_MOVED",
+    "13:20:00",
+    "NIFTY 25950 CE",
+    123.4
+   ],
+   [
+    "EXIT",
+    "13:20:30",
+    "NIFTY 25950 CE",
+    123.4
+   ],
+   [
+    "ENTRY",
+    "13:25:00",
+    "NIFTY 25950 CE",
+    110.31
+   ],
+   [
+    "SL_MOVED",
+    "13:32:15",
+    "NIFTY 25950 CE",
+    119.9
+   ],
+   [
+    "EXIT",
+    "13:35:15",
+    "NIFTY 25950 CE",
+    119.9
+   ]
+  ],
+  "losses": 0
+ },
+ "7|2026-12-04|replay": {
+  "trades": [
+   {
+    "opened": "09:31:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 119.5,
+    "sl": 123.85,
+    "target": 138.62,
+    "status": "STOPPED",
+    "exit": 120.95,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,019.5 broke opening range high 26,019.5",
+     "price above VWAP 25,979.8",
+     "OI shift near ATM +4,007,451 (put writing)",
+     "order flow: breakout-bar delta +55%, CVD +238,000",
+     "25950 CE: delta +0.53, IV 13.5%, spread 0.34%"
+    ]
+   },
+   {
+    "opened": "10:03:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 117.45,
+    "sl": 121.2,
+    "target": 136.24,
+    "status": "TARGET",
+    "exit": 148.3,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,935.1 broke opening range low 25,937.1",
+     "price below VWAP 26,023.2",
+     "order flow: breakout-bar delta -23%, CVD +108,044",
+     "25900 PE: delta -0.52, IV 13.5%, spread 0.17%"
+    ]
+   },
+   {
+    "opened": "11:35:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 123.4,
+    "sl": 123.4,
+    "target": 143.14,
+    "status": "STOPPED",
+    "exit": 118.4,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,030.1 broke opening range high 26,019.5",
+     "price above VWAP 25,914.0",
+     "OI shift near ATM +9,169,140 (put writing)",
+     "order flow: breakout-bar delta +55%, CVD +276,572",
+     "25950 CE: delta +0.54, IV 13.6%, spread 0.57%"
+    ]
+   },
+   {
+    "opened": "11:48:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 124.45,
+    "sl": 126.6,
+    "target": 144.43,
+    "status": "TARGET",
+    "exit": 144.95,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,918.9 broke opening range low 25,937.1",
+     "price below VWAP 25,922.0",
+     "order flow: breakout-bar delta -100%, CVD +17,715",
+     "25900 PE: delta -0.55, IV 13.5%, spread 0.16%"
+    ]
+   },
+   {
+    "opened": "12:11:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 118.1,
+    "sl": 118.1,
+    "target": 141.07,
+    "status": "TARGET",
+    "exit": 142.1,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,022.2 broke opening range high 26,019.5",
+     "price above VWAP 25,921.1",
+     "OI shift near ATM +9,892,826 (put writing)",
+     "order flow: breakout-bar delta +100%, CVD +422,995",
+     "25950 CE: delta +0.53, IV 13.6%, spread 0.34%"
+    ]
+   },
+   {
+    "opened": "13:16:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 117.75,
+    "sl": 123.4,
+    "target": 136.59,
+    "status": "STOPPED",
+    "exit": 122.35,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,023.7 broke opening range high 26,019.5",
+     "price above VWAP 25,930.8",
+     "volume 1.4x average",
+     "OI shift near ATM +9,691,316 (put writing)",
+     "order flow: breakout-bar delta +41%, CVD +545,676",
+     "25950 CE: delta +0.53, IV 13.6%, spread 0.51%"
+    ]
+   },
+   {
+    "opened": "13:25:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 122.0,
+    "sl": 112.24,
+    "target": 141.52,
+    "status": "STOPPED",
+    "exit": 110.85,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 26,031.5 broke opening range high 26,019.5",
+     "price above VWAP 25,934.7",
+     "OI shift near ATM +12,097,382 (put writing)",
+     "order flow: breakout-bar delta +59%, CVD +578,571",
+     "25950 CE: delta +0.55, IV 13.6%, spread 0.41%"
+    ]
+   },
+   {
+    "opened": "13:31:00",
+    "symbol": "NIFTY 25950 CE",
+    "side": "CE",
+    "strike": 25950,
+    "entry": 122.15,
+    "sl": 122.15,
+    "target": 141.69,
+    "status": "TARGET",
+    "exit": 145.45,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 26,032.0 broke opening range high 26,019.5",
+     "price above VWAP 25,936.4",
+     "OI shift near ATM +13,703,272 (put writing)",
+     "order flow: breakout-bar delta +61%, CVD +507,969",
+     "25950 CE: delta +0.55, IV 13.6%, spread 0.33%"
+    ]
+   }
+  ],
+  "alerts": [
+   [
+    "ENTRY",
+    "09:31:00",
+    "NIFTY 25950 CE",
+    109.94
+   ],
+   [
+    "SL_MOVED",
+    "09:33:00",
+    "NIFTY 25950 CE",
+    119.5
+   ],
+   [
+    "SL_MOVED",
+    "09:35:00",
+    "NIFTY 25950 CE",
+    123.85
+   ],
+   [
+    "EXIT",
+    "09:39:00",
+    "NIFTY 25950 CE",
+    123.85
+   ],
+   [
+    "ENTRY",
+    "10:03:00",
+    "NIFTY 25900 PE",
+    108.05
+   ],
+   [
+    "SL_MOVED",
+    "10:08:00",
+    "NIFTY 25900 PE",
+    117.45
+   ],
+   [
+    "SL_MOVED",
+    "10:10:00",
+    "NIFTY 25900 PE",
+    121.2
+   ],
+   [
+    "EXIT",
+    "10:10:00",
+    "NIFTY 25900 PE",
+    121.2
+   ],
+   [
+    "ENTRY",
+    "11:35:00",
+    "NIFTY 25950 CE",
+    113.53
+   ],
+   [
+    "SL_MOVED",
+    "11:41:00",
+    "NIFTY 25950 CE",
+    123.4
+   ],
+   [
+    "EXIT",
+    "11:42:00",
+    "NIFTY 25950 CE",
+    123.4
+   ],
+   [
+    "ENTRY",
+    "11:48:00",
+    "NIFTY 25900 PE",
+    114.46
+   ],
+   [
+    "SL_MOVED",
+    "11:54:00",
+    "NIFTY 25900 PE",
+    124.45
+   ],
+   [
+    "SL_MOVED",
+    "11:55:00",
+    "NIFTY 25900 PE",
+    126.6
+   ],
+   [
+    "EXIT",
+    "11:55:00",
+    "NIFTY 25900 PE",
+    126.6
+   ],
+   [
+    "ENTRY",
+    "12:11:00",
+    "NIFTY 25950 CE",
+    106.61
+   ],
+   [
+    "SL_MOVED",
+    "12:13:00",
+    "NIFTY 25950 CE",
+    118.1
+   ],
+   [
+    "EXIT",
+    "12:14:00",
+    "NIFTY 25950 CE",
+    118.1
+   ],
+   [
+    "ENTRY",
+    "13:16:00",
+    "NIFTY 25950 CE",
+    108.33
+   ],
+   [
+    "SL_MOVED",
+    "13:18:00",
+    "NIFTY 25950 CE",
+    117.75
+   ],
+   [
+    "SL_MOVED",
+    "13:20:00",
+    "NIFTY 25950 CE",
+    123.4
+   ],
+   [
+    "EXIT",
+    "13:21:00",
+    "NIFTY 25950 CE",
+    123.4
+   ],
+   [
+    "ENTRY",
+    "13:25:00",
+    "NIFTY 25950 CE",
+    112.24
+   ],
+   [
+    "EXIT",
+    "13:30:00",
+    "NIFTY 25950 CE",
+    112.24
+   ],
+   [
+    "ENTRY",
+    "13:31:00",
+    "NIFTY 25950 CE",
+    112.38
+   ],
+   [
+    "SL_MOVED",
+    "13:33:00",
+    "NIFTY 25950 CE",
+    122.15
+   ],
+   [
+    "EXIT",
+    "13:36:00",
+    "NIFTY 25950 CE",
+    122.15
+   ]
+  ],
+  "losses": 2
+ },
+ "123|2026-11-30|live": {
+  "trades": [
+   {
+    "opened": "09:41:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 134.1,
+    "sl": 134.1,
+    "target": 155.56,
+    "status": "TARGET",
+    "exit": 155.7,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,907.8 broke opening range low 25,910.2",
+     "price below VWAP 25,938.5",
+     "OI shift near ATM -3,301,671 (call writing)",
+     "order book buy/sell qty 0.57",
+     "order flow: breakout-bar delta -39%, CVD -9,142",
+     "25900 PE: delta -0.56, IV 13.5%, spread 0.37%"
+    ]
+   },
+   {
+    "opened": "10:36:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 136.65,
+    "sl": 136.65,
+    "target": 158.51,
+    "status": "TARGET",
+    "exit": 162.75,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,899.3 broke opening range low 25,910.2",
+     "OI shift near ATM -4,087,516 (call writing)",
+     "order book buy/sell qty 0.73",
+     "order flow: breakout-bar delta -100%, CVD -27,789",
+     "25900 PE: delta -0.57, IV 13.5%, spread 0.44%"
+    ]
+   },
+   {
+    "opened": "12:02:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 118.7,
+    "sl": 103.5,
+    "target": 149.1,
+    "status": "STOPPED",
+    "exit": 98.6,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,970.6 broke opening range high 25,966.1",
+     "price above VWAP 25,779.1",
+     "volume 2.4x average",
+     "order book buy/sell qty 2.46",
+     "order flow: breakout-bar delta +100%, CVD +192,006",
+     "25900 CE: delta +0.53, IV 13.6%, spread 0.51%"
+    ]
+   },
+   {
+    "opened": "12:17:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 125.8,
+    "sl": 125.8,
+    "target": 145.93,
+    "status": "TARGET",
+    "exit": 149.65,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,975.8 broke opening range high 25,966.1",
+     "price above VWAP 25,792.1",
+     "OI shift near ATM +3,200,301 (put writing)",
+     "order book buy/sell qty 1.49",
+     "order flow: breakout-bar delta +52%, CVD +181,802",
+     "25900 CE: delta +0.55, IV 13.6%, spread 0.56%"
+    ]
+   },
+   {
+    "opened": "13:02:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 114.85,
+    "sl": 105.66,
+    "target": 133.23,
+    "status": "STOPPED",
+    "exit": 102.5,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,972.0 broke opening range high 25,966.1",
+     "price above VWAP 25,838.2",
+     "volume 1.6x average",
+     "OI shift near ATM +1,816,179 (put writing)",
+     "order flow: breakout-bar delta +45%, CVD +161,017",
+     "25900 CE: delta +0.53, IV 13.5%, spread 0.35%"
+    ]
+   },
+   {
+    "opened": "13:09:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 129.6,
+    "sl": 129.6,
+    "target": 150.34,
+    "status": "TARGET",
+    "exit": 150.75,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,908.3 broke opening range low 25,910.2",
+     "OI shift near ATM -412,887 (call writing)",
+     "order book buy/sell qty 0.61",
+     "order flow: breakout-bar delta -83%, CVD +54,062",
+     "25900 PE: delta -0.56, IV 13.5%, spread 0.31%"
+    ]
+   },
+   {
+    "opened": "14:01:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 123.8,
+    "sl": 123.8,
+    "target": 143.61,
+    "status": "STOPPED",
+    "exit": 122.45,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,980.1 broke opening range high 25,966.1",
+     "price above VWAP 25,836.3",
+     "OI shift near ATM +4,846,647 (put writing)",
+     "order book buy/sell qty 2.11",
+     "order flow: breakout-bar delta +100%, CVD +189,217",
+     "25900 CE: delta +0.55, IV 13.6%, spread 0.49%"
+    ]
+   },
+   {
+    "opened": "14:26:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 113.5,
+    "sl": 104.42,
+    "target": 131.66,
+    "status": "STOPPED",
+    "exit": 104.15,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,967.1 broke opening range high 25,966.1",
+     "price above VWAP 25,847.4",
+     "OI shift near ATM +7,096,064 (put writing)",
+     "order flow: breakout-bar delta +25%, CVD +94,150",
+     "25900 CE: delta +0.53, IV 13.5%, spread 0.35%"
+    ]
+   },
+   {
+    "opened": "14:35:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 133.35,
+    "sl": 133.35,
+    "target": 154.69,
+    "status": "TARGET",
+    "exit": 155.0,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,901.7 broke opening range low 25,910.2",
+     "volume 1.3x average",
+     "order book buy/sell qty 0.48",
+     "order flow: breakout-bar delta -63%, CVD -124,808",
+     "25900 PE: delta -0.58, IV 13.5%, spread 0.23%"
+    ]
+   }
+  ],
+  "alerts": [
+   [
+    "ENTRY",
+    "09:41:00",
+    "NIFTY 25900 PE",
+    123.37
+   ],
+   [
+    "SL_MOVED",
+    "09:42:45",
+    "NIFTY 25900 PE",
+    134.1
+   ],
+   [
+    "EXIT",
+    "09:43:15",
+    "NIFTY 25900 PE",
+    134.1
+   ],
+   [
+    "ENTRY",
+    "10:36:00",
+    "NIFTY 25900 PE",
+    125.72
+   ],
+   [
+    "SL_MOVED",
+    "10:37:30",
+    "NIFTY 25900 PE",
+    136.65
+   ],
+   [
+    "EXIT",
+    "10:41:30",
+    "NIFTY 25900 PE",
+    136.65
+   ],
+   [
+    "ENTRY",
+    "12:02:00",
+    "NIFTY 25900 CE",
+    103.5
+   ],
+   [
+    "EXIT",
+    "12:06:30",
+    "NIFTY 25900 CE",
+    103.5
+   ],
+   [
+    "ENTRY",
+    "12:17:00",
+    "NIFTY 25900 CE",
+    115.74
+   ],
+   [
+    "SL_MOVED",
+    "12:18:45",
+    "NIFTY 25900 CE",
+    125.8
+   ],
+   [
+    "EXIT",
+    "12:20:45",
+    "NIFTY 25900 CE",
+    125.8
+   ],
+   [
+    "ENTRY",
+    "13:02:00",
+    "NIFTY 25900 CE",
+    105.66
+   ],
+   [
+    "EXIT",
+    "13:04:30",
+    "NIFTY 25900 CE",
+    105.66
+   ],
+   [
+    "ENTRY",
+    "13:09:00",
+    "NIFTY 25900 PE",
+    119.23
+   ],
+   [
+    "SL_MOVED",
+    "13:10:30",
+    "NIFTY 25900 PE",
+    129.6
+   ],
+   [
+    "EXIT",
+    "13:14:15",
+    "NIFTY 25900 PE",
+    129.6
+   ],
+   [
+    "ENTRY",
+    "14:01:00",
+    "NIFTY 25900 CE",
+    113.9
+   ],
+   [
+    "SL_MOVED",
+    "14:03:15",
+    "NIFTY 25900 CE",
+    123.8
+   ],
+   [
+    "EXIT",
+    "14:06:00",
+    "NIFTY 25900 CE",
+    123.8
+   ],
+   [
+    "ENTRY",
+    "14:26:00",
+    "NIFTY 25900 CE",
+    104.42
+   ],
+   [
+    "EXIT",
+    "14:29:00",
+    "NIFTY 25900 CE",
+    104.42
+   ],
+   [
+    "ENTRY",
+    "14:35:00",
+    "NIFTY 25900 PE",
+    122.68
+   ],
+   [
+    "SL_MOVED",
+    "14:36:15",
+    "NIFTY 25900 PE",
+    133.35
+   ],
+   [
+    "EXIT",
+    "14:38:30",
+    "NIFTY 25900 PE",
+    133.35
+   ]
+  ],
+  "losses": 4
+ },
+ "123|2026-11-30|replay": {
+  "trades": [
+   {
+    "opened": "09:41:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 132.85,
+    "sl": 132.85,
+    "target": 154.11,
+    "status": "TARGET",
+    "exit": 162.1,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,907.8 broke opening range low 25,910.2",
+     "price below VWAP 25,938.8",
+     "OI shift near ATM -3,205,802 (call writing)",
+     "order flow: breakout-bar delta -39%, CVD +1,042",
+     "25900 PE: delta -0.56, IV 13.5%, spread 0.53%"
+    ]
+   },
+   {
+    "opened": "10:36:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 136.8,
+    "sl": 136.8,
+    "target": 158.69,
+    "status": "TARGET",
+    "exit": 164.35,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,899.3 broke opening range low 25,910.2",
+     "OI shift near ATM -4,024,584 (call writing)",
+     "order flow: breakout-bar delta -100%, CVD -33,164",
+     "25900 PE: delta -0.57, IV 13.5%, spread 0.51%"
+    ]
+   },
+   {
+    "opened": "12:02:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 117.2,
+    "sl": 102.11,
+    "target": 147.39,
+    "status": "STOPPED",
+    "exit": 100.6,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,970.6 broke opening range high 25,966.1",
+     "price above VWAP 25,779.0",
+     "volume 2.4x average",
+     "order flow: breakout-bar delta +100%, CVD +185,770",
+     "25900 CE: delta +0.53, IV 13.5%, spread 0.51%"
+    ]
+   },
+   {
+    "opened": "12:17:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 119.7,
+    "sl": 129.9,
+    "target": 138.85,
+    "status": "TARGET",
+    "exit": 143.4,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,975.8 broke opening range high 25,966.1",
+     "price above VWAP 25,791.7",
+     "OI shift near ATM +3,130,561 (put writing)",
+     "order flow: breakout-bar delta +52%, CVD +160,888",
+     "25900 CE: delta +0.54, IV 13.6%, spread 0.25%"
+    ]
+   },
+   {
+    "opened": "13:02:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 116.75,
+    "sl": 107.41,
+    "target": 135.43,
+    "status": "STOPPED",
+    "exit": 98.95,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,972.0 broke opening range high 25,966.1",
+     "price above VWAP 25,838.2",
+     "volume 1.6x average",
+     "OI shift near ATM +1,889,996 (put writing)",
+     "order flow: breakout-bar delta +45%, CVD +168,298",
+     "25900 CE: delta +0.53, IV 13.6%, spread 0.26%"
+    ]
+   },
+   {
+    "opened": "13:09:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 129.15,
+    "sl": 134.2,
+    "target": 149.81,
+    "status": "TARGET",
+    "exit": 153.95,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,908.3 broke opening range low 25,910.2",
+     "OI shift near ATM -355,576 (call writing)",
+     "order flow: breakout-bar delta -83%, CVD +59,897",
+     "25900 PE: delta -0.56, IV 13.5%, spread 0.31%"
+    ]
+   },
+   {
+    "opened": "14:01:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 120.25,
+    "sl": 120.25,
+    "target": 139.54,
+    "status": "TARGET",
+    "exit": 142.05,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,980.1 broke opening range high 25,966.1",
+     "price above VWAP 25,836.2",
+     "OI shift near ATM +5,901,293 (put writing)",
+     "order flow: breakout-bar delta +100%, CVD +175,722",
+     "25900 CE: delta +0.54, IV 13.6%, spread 0.25%"
+    ]
+   },
+   {
+    "opened": "14:26:00",
+    "symbol": "NIFTY 25900 CE",
+    "side": "CE",
+    "strike": 25900,
+    "entry": 112.4,
+    "sl": 103.41,
+    "target": 130.38,
+    "status": "STOPPED",
+    "exit": 92.75,
+    "breakeven": false,
+    "reasons": [
+     "1-min close 25,967.1 broke opening range high 25,966.1",
+     "price above VWAP 25,847.4",
+     "OI shift near ATM +7,099,949 (put writing)",
+     "order flow: breakout-bar delta +25%, CVD +90,647",
+     "25900 CE: delta +0.52, IV 13.5%, spread 0.36%"
+    ]
+   },
+   {
+    "opened": "14:35:00",
+    "symbol": "NIFTY 25900 PE",
+    "side": "PE",
+    "strike": 25900,
+    "entry": 131.7,
+    "sl": 131.7,
+    "target": 152.77,
+    "status": "TARGET",
+    "exit": 153.55,
+    "breakeven": true,
+    "reasons": [
+     "1-min close 25,901.7 broke opening range low 25,910.2",
+     "volume 1.3x average",
+     "order flow: breakout-bar delta -63%, CVD -114,062",
+     "25900 PE: delta -0.57, IV 13.5%, spread 0.46%"
+    ]
+   }
+  ],
+  "alerts": [
+   [
+    "ENTRY",
+    "09:41:00",
+    "NIFTY 25900 PE",
+    122.22
+   ],
+   [
+    "SL_MOVED",
+    "09:43:00",
+    "NIFTY 25900 PE",
+    132.85
+   ],
+   [
+    "EXIT",
+    "09:44:00",
+    "NIFTY 25900 PE",
+    132.85
+   ],
+   [
+    "ENTRY",
+    "10:36:00",
+    "NIFTY 25900 PE",
+    125.86
+   ],
+   [
+    "SL_MOVED",
+    "10:38:00",
+    "NIFTY 25900 PE",
+    136.8
+   ],
+   [
+    "EXIT",
+    "10:42:00",
+    "NIFTY 25900 PE",
+    136.8
+   ],
+   [
+    "ENTRY",
+    "12:02:00",
+    "NIFTY 25900 CE",
+    102.11
+   ],
+   [
+    "EXIT",
+    "12:07:00",
+    "NIFTY 25900 CE",
+    102.11
+   ],
+   [
+    "ENTRY",
+    "12:17:00",
+    "NIFTY 25900 CE",
+    110.12
+   ],
+   [
+    "SL_MOVED",
+    "12:18:00",
+    "NIFTY 25900 CE",
+    119.7
+   ],
+   [
+    "SL_MOVED",
+    "12:20:00",
+    "NIFTY 25900 CE",
+    129.9
+   ],
+   [
+    "EXIT",
+    "12:20:00",
+    "NIFTY 25900 CE",
+    129.9
+   ],
+   [
+    "ENTRY",
+    "13:02:00",
+    "NIFTY 25900 CE",
+    107.41
+   ],
+   [
+    "EXIT",
+    "13:05:00",
+    "NIFTY 25900 CE",
+    107.41
+   ],
+   [
+    "ENTRY",
+    "13:09:00",
+    "NIFTY 25900 PE",
+    118.82
+   ],
+   [
+    "SL_MOVED",
+    "13:11:00",
+    "NIFTY 25900 PE",
+    129.15
+   ],
+   [
+    "SL_MOVED",
+    "13:15:00",
+    "NIFTY 25900 PE",
+    134.2
+   ],
+   [
+    "EXIT",
+    "13:15:00",
+    "NIFTY 25900 PE",
+    134.2
+   ],
+   [
+    "ENTRY",
+    "14:01:00",
+    "NIFTY 25900 CE",
+    110.61
+   ],
+   [
+    "SL_MOVED",
+    "14:04:00",
+    "NIFTY 25900 CE",
+    120.25
+   ],
+   [
+    "EXIT",
+    "14:04:00",
+    "NIFTY 25900 CE",
+    120.25
+   ],
+   [
+    "ENTRY",
+    "14:26:00",
+    "NIFTY 25900 CE",
+    103.41
+   ],
+   [
+    "EXIT",
+    "14:31:00",
+    "NIFTY 25900 CE",
+    103.41
+   ],
+   [
+    "ENTRY",
+    "14:35:00",
+    "NIFTY 25900 PE",
+    121.16
+   ],
+   [
+    "SL_MOVED",
+    "14:37:00",
+    "NIFTY 25900 PE",
+    131.7
+   ],
+   [
+    "EXIT",
+    "14:38:00",
+    "NIFTY 25900 PE",
+    131.7
+   ]
+  ],
+  "losses": 3
+ }
+}

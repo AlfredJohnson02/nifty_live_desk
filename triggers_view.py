@@ -240,12 +240,18 @@ def today_only(tr, today=None):
 
 
 # ------------------------------------------------------------------------------------------------ sections
-def _results_today(tr, table, cfg):
+def _results_today(tr, table, cfg, compact=False):
+    """compact (the live tab with the Today dashboard on top): no KPI rows / cumulative line here (the dashboard has
+    them), only the limits row, the trades table and the shadow table."""
     rep = tr.get("report_today")
     if not rep:
         return
-    if not CL.header("trig_open_results", "Today's results (paper, signals taken automatically)",
+    if not CL.header("trig_open_results", "Today's trades (paper, signals taken automatically)" if compact
+                     else "Today's results (paper, signals taken automatically)",
                      f"{rep['trades']} trades · {rep['open']} open · net {_rs(rep['net'], True)}"):
+        return
+    if compact:
+        _results_compact(tr, table, cfg, rep)
         return
     CL.note(f"fill at the ask when the signal candle closes · exit at stop loss, target 1:{cfg.get('rr_t1', 2):g} or "
             f"square-off {cfg.get('square_off', '15:20')} · ≈ = option prices from 1-min candles · charges estimated")
@@ -286,6 +292,33 @@ def _results_today(tr, table, cfg):
     else:
         st.caption("The line starts with the first exit.")
 
+    _trades_and_shadow(tr, table, rep)
+
+
+def _results_compact(tr, table, cfg, rep):
+    """The limits / charges numbers the Today dashboard does not show, then the unchanged trades and shadow tables."""
+    max_t, max_c = rep.get("max_trades"), rep.get("max_capital")
+    other = rep.get("other_skip_reasons") or {}
+    other_txt = " · ".join(f"{k} ×{v}" for k, v in sorted(other.items(), key=lambda kv: -kv[1])[:3])
+    _kpis([
+        _kpi("Trades taken", f"{rep['trades']} / {max_t if max_t is not None else '∞'}", "daily limit"),
+        _kpi("Capital used", _rs(rep["capital_used"]), f"of ₹{inr(max_c)}" if max_c else "no capital limit"),
+        _kpi("Gross P&L", _rs(rep["gross"], True), None, _pnl_colour(rep["gross"])),
+        _kpi("Charges", _rs(rep["charges"]), "estimated"),
+        _kpi("Squared-off", rep["squared_off"], f"other exits {rep['other_exits']}" if rep["other_exits"] else None),
+        _kpi("Above ₹" + inr(cfg.get("capital_buffer_max") or 60000) + " buffer", rep["flagged"],
+             "1-lot trades flagged", AMBER if rep["flagged"] else None),
+        _kpi("Skipped by daily limits", rep["skipped_by_limit"],
+             f"shadow net {_rs(rep['shadow_net'], True)} ({rep['shadow_closed']} closed)"),
+        _kpi("Other skips", rep["other_skips"], other_txt or "e.g. no strike, after 15:00"),
+    ])
+    if tr.get("day_summary"):
+        with st.expander("End-of-day summary", expanded=False):
+            st.code(tr["day_summary"], language=None)
+    _trades_and_shadow(tr, table, rep)
+
+
+def _trades_and_shadow(tr, table, rep):
     st.markdown("**Trades**")
     rows = rep.get("trades_table") or []
     if rows:
@@ -304,7 +337,411 @@ def _results_today(tr, table, cfg):
         table(_fmt_table(pd.DataFrame(sh).drop(columns=["Date"], errors="ignore")))
 
 
-def _open_trades(tr, cfg):
+def _today_dashboard(s, tr, note=None, data_dir=None):
+    """Sections 1-4: the Trade Triggers History dashboard for today (history_dashboard.render_today_dashboard),
+    keys tt_live_*. Real-market trades only (the caller passes the live journal's trades when the Simulator runs)."""
+    import history_dashboard as HD
+    import strategy_view as SV
+    import trigger_trades as TT
+    st.markdown(SV.CSS, unsafe_allow_html=True)
+    tr = tr or {}
+    day = tr.get("day") or (s or {}).get("session_date") or str((s or {}).get("time_ist", ""))[:10] or None
+    df = TT.live_frame(tr.get("signals") or [], tr.get("open_trades") or [])
+    now = str((s or {}).get("time_ist", ""))[11:19] or None
+    blocked = block_note(day, data_dir)
+    note = " · ".join(x for x in (note, blocked) if x) or None
+    HD.render_today_dashboard(df, day, key_prefix="tt_live", now=now, note=note)
+
+
+def block_note(day, data_dir=None):
+    """"🚫 new trades blocked since 13:42" / "new trades were blocked 13:42–14:10" for the Today panel."""
+    import trade_block as TBK
+    if not day:
+        return None
+    b = TBK.status(day, data_dir)
+    if not b["intervals"]:
+        return None
+    if b["blocked"]:
+        return f"🚫 new trades blocked since {b['since'][:5]}"
+    return "new trades were blocked " + ", ".join(f"{x[:5]}–{y[:5]}" for x, y in b["intervals"])
+
+
+EXIT_CSS = """<style>
+div[class*="st-key-trig_card_"] {position:relative; gap:0.35rem;}
+div[class*="st-key-trig_card_"] div[class*="st-key-exit_"] {position:absolute; top:8px; right:10px; z-index:3;
+  width:auto !important;}
+div[class*="st-key-trig_card_"] div[class*="st-key-exit_"] button {padding:2px 10px; min-height:0; font-size:12.5px;
+  font-weight:700; border-color:#ef4444; color:#fca5a5; background:#1a0b0b;}
+div[class*="st-key-trig_card_"] div[class*="st-key-exit_"] button:hover {background:#3a1111; color:#fff;}
+</style>"""
+
+
+def _safe(i):
+    return "".join(ch if ch.isalnum() else "_" for ch in str(i))
+
+
+# ------------------------------------------------------------------------------------------ desk link (exits, block)
+WAIT_S = 8.0          # how long a click waits for the desk's answer before reporting "pending"
+
+
+def _age(sec):
+    return f"{sec:.0f}s" if sec < 90 else f"{sec / 60:.0f} min"
+
+
+def desk_link(data_dir):
+    """How the page reaches the engine now: {"mode": "desk" | "old_desk" | "stopped", "desk": heartbeat or None,
+    "line": "Desk: connected · last heartbeat 2s ago"}.
+      desk      a desk with the command loop is running: exits go to it (desk_commands) and it answers
+      old_desk  desk.lock is held but no heartbeat: a desk started before this code, or hung -> nothing is sent
+                (it would keep managing the trade in memory); ⟳ Restart fixes it
+      stopped   no desk: exits close the paper trade directly in today's journal (fallback)"""
+    import desk_commands as DC
+    import paths as P
+    try:
+        ds = DC.desks(data_dir)
+    except Exception as e:
+        return {"mode": "old_desk", "desk": None, "line": f"Desk: command store unavailable ({e})"}
+    if ds:
+        d = ds[0]
+        i = d["info"]
+        extra = " · catching up (exits wait until it is live)" if i.get("replay") else ""
+        blk = " · block check on" if i.get("block_check") else " · ⚠ no block check (Simulator?)"
+        many = (f" · ⚠ {len(ds)} desks running on the same data (pids {', '.join(str(x['pid']) for x in ds)}): "
+                f"close all but one, each manages the same trades") if len(ds) > 1 else ""
+        return {"mode": "desk", "desk": d, "many": len(ds) > 1,
+                "line": f"Desk: connected · last heartbeat {_age(d['age'])} ago{extra}{blk}{many}"}
+    pid = P.lock_holder(data_dir)
+    if pid:
+        return {"mode": "old_desk", "desk": None,
+                "line": f"Desk: not responding (pid {pid} holds the desk lock but sends no heartbeat: it runs code "
+                        f"from before the command link, or is stuck). Press ⟳ Restart."}
+    return {"mode": "stopped", "desk": None,
+            "line": "Desk: stopped · exits close the paper trades directly in today's journal at the last Now price"}
+
+
+def _res_text(r):
+    st_ = r.get("status")
+    if st_ == "exited":
+        return f"exited @ ₹{r['exit_price']:,.2f} · P&L ₹{inr(r.get('net'), sign=True)}"
+    if st_ == "pending":
+        return "pending: the desk has not confirmed yet (checked again on every refresh)"
+    return f"{st_}: {r.get('msg') or ''}".strip()
+
+
+def _pending_map():
+    return st.session_state.setdefault("trig_pending_cmds", {})      # command id -> {"tid", "option", "batch"}
+
+
+def _pending_tids():
+    return {v["tid"] for v in _pending_map().values()}
+
+
+def _fallback_exit(a, reason, data_dir):
+    """Desk stopped: close in today's journal at the last known Now premium (paper trades only)."""
+    import desk_commands as DC
+    import paper_exit as PX
+    tid = a["id"]
+    res = PX.close_from_journal(os.path.join(data_dir, "trade_triggers.jsonl"), tid, a.get("premium_now"), reason)
+    res.setdefault("option", a.get("option"))
+    try:
+        DC.record("exit", tid, "done" if res.get("ok") else "skipped" if res.get("status") == "already closed"
+                  else "failed", res, a.get("premium_now"), reason, data_dir=data_dir)
+    except Exception:
+        pass
+    return res
+
+
+def send_exits(rows, reason, data_dir, wait_s=None):
+    """THE page-side exit for one card or Exit all. Returns {trade id: result} for EVERY row (exited / already
+    closed / no price / failed / pending). Never double-sends: a trade with an exit still pending is reported
+    "pending"; the desk claims each command once."""
+    import uuid
+    import desk_commands as DC
+    link = desk_link(data_dir)
+    out, cids = {}, {}
+    batch = uuid.uuid4().hex[:8]
+    held = set((link["desk"] or {}).get("info", {}).get("open") or []) if link["mode"] == "desk" else set()
+    replay = link["mode"] == "desk" and link["desk"]["info"].get("replay")
+    busy = _pending_tids()
+    for a in rows:
+        tid, opt = a["id"], a.get("option") or a["id"]
+        if tid in busy:
+            out[tid] = {"ok": False, "status": "pending", "id": tid, "option": opt}
+        elif link["mode"] == "old_desk":
+            out[tid] = {"ok": False, "status": "failed", "id": tid, "option": opt,
+                        "msg": "desk not responding (press ⟳ Restart): left open"}
+        elif link["mode"] == "stopped":
+            if a.get("premium_now") is None:
+                out[tid] = {"ok": False, "status": "no price", "id": tid, "option": opt,
+                            "msg": "no last price for this strike: left open"}
+            else:
+                out[tid] = _fallback_exit(a, reason, data_dir)
+        elif tid not in held and not replay:
+            out[tid] = {"ok": False, "status": "already closed", "id": tid, "option": opt,
+                        "msg": "the desk no longer has it open: nothing done"}
+        else:
+            cids[tid] = DC.submit("exit", tid, a.get("premium_now"), reason, batch, data_dir)
+    if cids:
+        rows_ = DC.wait(cids.values(), WAIT_S if wait_s is None else wait_s, data_dir)
+        opts = {a["id"]: a.get("option") or a["id"] for a in rows}
+        for tid, cid in cids.items():
+            r = rows_.get(cid) or {}
+            if r.get("status") in DC.FINAL:
+                out[tid] = dict(r.get("result") or {}, option=(r.get("result") or {}).get("option") or opts[tid])
+            else:
+                out[tid] = {"ok": False, "status": "pending", "id": tid, "option": opts[tid]}
+                _pending_map()[cid] = {"tid": tid, "option": opts[tid], "batch": batch}
+    return out, batch
+
+
+def _report(results, title, batch):
+    """Kept under the kill switches: one line per trade of the click (all N)."""
+    st.session_state["trig_kill_report"] = {"title": title, "batch": batch, "results": results}
+
+
+def _summary(results):
+    ok = [r for r in results.values() if r.get("ok")]
+    net = sum(r.get("net") or 0 for r in ok)
+    pend = sum(1 for r in results.values() if r.get("status") == "pending")
+    msg = f"Exited {len(ok)} position{'' if len(ok) == 1 else 's'} · total P&L ₹{inr(net, sign=True)}"
+    return msg + (f" · {pend} pending" if pend else ""), ok, pend
+
+
+def _poll_pending(data_dir):
+    """Commands that were still pending when their click returned: their answers arrive here (any later run)."""
+    import desk_commands as DC
+    pm = _pending_map()
+    if not pm:
+        return
+    try:
+        rows = DC.get(pm.keys(), data_dir)
+    except Exception:
+        return
+    rep_ = st.session_state.get("trig_kill_report")
+    for cid, meta in list(pm.items()):
+        r = rows.get(cid)
+        if r is None or r.get("status") not in DC.FINAL:
+            continue
+        del pm[cid]
+        res = dict(r.get("result") or {}, option=(r.get("result") or {}).get("option") or meta["option"])
+        if rep_ and rep_.get("batch") == meta["batch"]:
+            rep_["results"][meta["tid"]] = res
+            if not any(x.get("status") == "pending" for x in rep_["results"].values()):
+                st.toast(_summary(rep_["results"])[0], icon="✅")
+        elif res.get("ok"):
+            st.toast(f"Exited {res['option']} @ ₹{res['exit_price']:,.2f} · P&L ₹{inr(res.get('net'), sign=True)}",
+                     icon="✅")
+        else:
+            st.toast(f"{res['option']}: {_res_text(res)}", icon="⚠️")
+
+
+def _exit_ask(ask_key):
+    st.session_state[ask_key] = True
+
+
+def _exit_cancel(ask_key):
+    st.session_state.pop(ask_key, None)
+
+
+def _exit_confirm(ask_key, a, data_dir):
+    """Card Confirm: the shared exit for this one trade, reason "Manual exit"; waits for the desk's answer."""
+    import paper_exit as PX
+    st.session_state.pop(ask_key, None)
+    res, _ = send_exits([a], PX.MANUAL, data_dir)
+    r = res[a["id"]]
+    if r.get("ok"):
+        st.toast(f"Exited {r['option']} @ ₹{r['exit_price']:,.2f} · P&L ₹{inr(r.get('net'), sign=True)}", icon="✅")
+    elif r.get("status") == "pending":
+        st.toast(f"{r['option']}: exit sent, the desk has not confirmed yet: checking again on the next refresh.",
+                 icon="⏳")
+    else:
+        st.toast(f"{r['option']}: {_res_text(r)}", icon="⚠️")
+
+
+def _exit_controls(a, sid, data_dir, can_exit, why_not):
+    """The card's "Exit trade" button (top right) and, after a click, Confirm exit @ ₹x? / Cancel below the card."""
+    tid = a["id"]
+    ask_key = f"exit_ask_{sid}"
+    prem = a.get("premium_now")
+    if tid in _pending_tids():
+        st.button("Exiting…", key=f"exit_{sid}", disabled=True)
+        st.caption("Exit sent: waiting for the desk's confirmation (checked on every refresh).")
+        return
+    st.button("Exit trade", key=f"exit_{sid}", disabled=not can_exit, on_click=_exit_ask, args=(ask_key,),
+              help=why_not or "Close this paper trade now at the Now premium (asks to confirm).")
+    if not st.session_state.get(ask_key) or not can_exit:
+        return
+    if prem is None:
+        st.error("No live price for this strike right now: the trade can't be closed. Try again in a moment.")
+        st.button("OK", key=f"exit_no_{sid}", on_click=_exit_cancel, args=(ask_key,))
+        return
+    c1, c2, c3 = st.columns([3, 1.2, 1], vertical_alignment="center")
+    with c1:
+        st.markdown(f"**Confirm exit @ ₹{prem:,.2f}?**" + (" (≈ estimated price)" if a.get("premium_est") else ""))
+    with c2:
+        st.button("Confirm", key=f"exit_ok_{sid}", type="primary", on_click=_exit_confirm,
+                  args=(ask_key, a, data_dir))
+    with c3:
+        st.button("Cancel", key=f"exit_no_{sid}", on_click=_exit_cancel, args=(ask_key,))
+
+
+KILL_CSS = """<style>
+div[class*="st-key-ks_exit_all"] button, div[class*="st-key-ks_both"] button {background:#7f1d1d; border-color:#ef4444;
+  color:#fff; font-weight:800;}
+div[class*="st-key-ks_exit_all"] button:hover, div[class*="st-key-ks_both"] button:hover {background:#991b1b;
+  color:#fff;}
+div[class*="st-key-ks_block"] button {background:#431407; border-color:#f97316; color:#fdba74; font-weight:800;}
+div[class*="st-key-ks_block"] button:hover {background:#7c2d12; color:#fff;}
+div[class*="st-key-ks_unblock"] button {background:#0b1220; border-color:#f97316; color:#fdba74; font-weight:700;}
+</style>"""
+
+
+def _ks_set(key, val):
+    if val:
+        st.session_state[key] = True
+    else:
+        st.session_state.pop(key, None)
+
+
+def _ks_exit_all(rows, data_dir, reason):
+    """Exit all: the shared exit for every open trade shown (all N listed in the report), one summary toast."""
+    res, batch = send_exits(rows, reason, data_dir)
+    msg, ok, pend = _summary(res)
+    _report(res, msg, batch)
+    st.toast(msg, icon="✅" if ok and len(ok) == len(res) else "⏳" if pend else "⚠️")
+
+
+def _ks_block(on, day, data_dir):
+    """Saves the block flag (trade_block.json, read by the engines before every entry) and asks the running desk to
+    confirm its engines check it (desk_commands "block" / "unblock")."""
+    import desk_commands as DC
+    import trade_block as TBK
+    TBK.set_blocked(on, day, data_dir=data_dir, by="Trade Triggers tab")
+    link = desk_link(data_dir)
+    kind = "block" if on else "unblock"
+    if link["mode"] != "desk":
+        note = ("saved; the desk is stopped: it applies from the next start" if link["mode"] == "stopped"
+                else "saved, but the desk is not responding: press ⟳ Restart so its engines read it")
+        st.session_state["trig_block_ack"] = {"ok": link["mode"] == "stopped", "msg": f"{kind.title()} {note}."}
+        return
+    cid = DC.submit(kind, None, None, None, None, data_dir)
+    r = DC.wait([cid], 3.0, data_dir).get(cid) or {}
+    res = r.get("result") or {}
+    if r.get("status") == "done":
+        st.session_state["trig_block_ack"] = {"ok": True, "msg": f"{kind.title()} confirmed by the desk: new trades "
+                                              + ("blocked" if res.get("blocked_now") else "allowed") + "."}
+    else:
+        st.session_state["trig_block_ack"] = {"ok": False, "msg": f"{kind.title()} saved; the desk has not confirmed "
+                                              f"({r.get('status') or 'no answer'}: {res.get('msg') or 'pending'})."}
+
+
+def _ks_confirm_exit(rows, data_dir, day, block):
+    import paper_exit as PX
+    st.session_state.pop("ks_ask_exit", None)
+    st.session_state.pop("ks_ask_both", None)
+    if block:
+        _ks_block(True, day, data_dir)
+    if rows:
+        _ks_exit_all(rows, data_dir, PX.KILL)
+
+
+def _ks_confirm_unblock(day, data_dir):
+    st.session_state.pop("ks_ask_unblock", None)
+    _ks_block(False, day, data_dir)
+
+
+def kill_switches(tr, data_dir, can_exit, why_not):
+    """Between Open paper trades and Today's trades: Exit all current positions · Block further trades today ·
+    Exit all + Block today. Keys ks_*."""
+    import trade_block as TBK
+    day = tr.get("day")
+    opens = tr.get("open_trades") or []
+    pend = _pending_tids()
+    rows = [a for a in opens if a.get("id") not in pend]
+    est = sum(a.get("pnl_now") or 0 for a in rows if a.get("premium_now") is not None)
+    blk = TBK.status(day, data_dir) if day else {"blocked": False}
+    st.markdown(KILL_CSS, unsafe_allow_html=True)
+    link = desk_link(data_dir)
+    colr = RED if link.get("many") else {"desk": GREEN, "stopped": AMBER}.get(link["mode"], RED)
+    st.markdown(f"<div style='font-size:12.5px;color:{colr}'>● {link['line']}</div>", unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.button(f"⛔ Exit all current positions ({len(rows)})", key="ks_exit_all", width="stretch",
+                  disabled=not (can_exit and rows), on_click=_ks_set, args=("ks_ask_exit", True))
+        st.caption("Closes every open paper trade at its Now premium · exit reason \"Manual exit – kill switch\"."
+                   if can_exit or not why_not else why_not)
+        if st.session_state.get("ks_ask_exit") and can_exit and rows:
+            st.markdown(f"**Exit all {len(rows)} position{'' if len(rows) == 1 else 's'}? "
+                        f"Est. P&L ₹{inr(est, sign=True)}** (before charges)")
+            a, b = st.columns(2)
+            a.button("Confirm", key="ks_exit_ok", type="primary", on_click=_ks_confirm_exit,
+                     args=(rows, data_dir, day, False))
+            b.button("Cancel", key="ks_exit_no", on_click=_ks_set, args=("ks_ask_exit", False))
+    with c2:
+        if blk["blocked"]:
+            st.button(f"🚫 Trades blocked since {blk['since'][:5]} · Unblock…", key="ks_unblock", width="stretch",
+                      on_click=_ks_set, args=("ks_ask_unblock", True))
+            st.caption("No engine opens new trades today; open trades keep their stop / target.")
+            if st.session_state.get("ks_ask_unblock"):
+                st.markdown("**Allow new trades again for today?**")
+                a, b = st.columns(2)
+                a.button("Unblock", key="ks_unblock_ok", type="primary", on_click=_ks_confirm_unblock, args=(day, data_dir))
+                b.button("Cancel", key="ks_unblock_no", on_click=_ks_set, args=("ks_ask_unblock", False))
+        else:
+            st.button("🚫 Block further trades today", key="ks_block", width="stretch", disabled=not day,
+                      on_click=_ks_block, args=(True, day, data_dir))
+            st.caption("Stops every engine opening new trades for the rest of today; signals show as "
+                       "\"Blocked – not taken\". Open trades keep running.")
+    with c3:
+        st.button("⛔🚫 Exit all + Block today", key="ks_both", width="stretch", disabled=not day,
+                  on_click=_ks_set, args=("ks_ask_both", True))
+        st.caption("Both in one confirmed click.")
+        if st.session_state.get("ks_ask_both") and day:
+            st.markdown(f"**Block new trades and exit all {len(rows)} position{'' if len(rows) == 1 else 's'}? "
+                        f"Est. P&L ₹{inr(est, sign=True)}**" + ("" if can_exit else " (exits unavailable: "
+                                                                 "the block only)"))
+            a, b = st.columns(2)
+            a.button("Confirm", key="ks_both_ok", type="primary", on_click=_ks_confirm_exit,
+                     args=(rows if can_exit else [], data_dir, day, True))
+            b.button("Cancel", key="ks_both_no", on_click=_ks_set, args=("ks_ask_both", False))
+    ack = st.session_state.get("trig_block_ack")
+    if ack:
+        (st.success if ack["ok"] else st.warning)(ack["msg"])
+    rep_ = st.session_state.get("trig_kill_report")
+    if rep_:
+        res = rep_["results"]
+        msg, ok, pend_n = _summary(res)
+        bad = len(res) - len(ok) - pend_n
+        lines = "".join(f"\n- {r.get('option') or tid}: {_res_text(r)}" for tid, r in res.items())
+        box = st.success if len(ok) == len(res) else st.info if not bad else st.error
+        box(f"**{msg}** ({len(res)} trade{'' if len(res) == 1 else 's'} at confirm){lines}")
+        st.button("Clear", key="ks_report_clear", on_click=_ks_set, args=("trig_kill_report", False))
+
+
+def block_banner(day, data_dir=None):
+    """The page-top banner while new trades are blocked for the session date."""
+    import trade_block as TBK
+    if not day:
+        return
+    b = TBK.status(day, data_dir)
+    if b["blocked"]:
+        st.markdown(f"<div class='banner' style='border-color:#f97316;color:#fdba74;background:#1c0a02;font-weight:700'>"
+                    f"🚫 New trades blocked for today (since {b['since'][:5]})</div>", unsafe_allow_html=True)
+
+
+def _exit_allowed(tr, status):
+    """(can exit, why not): today's real-market (LIVE) paper trades. A running desk closes them at the live bid; a
+    stopped desk -> closed directly in the journal at the last Now price (send_exits decides)."""
+    import feeds
+    if tr.get("session") not in (None, "LIVE"):
+        return False, "Not the live session (Simulator trades are not exited here)."
+    day = tr.get("day")
+    if day and str(day)[:10] != str(feeds.today_ist()):
+        return False, "These are an earlier session's trades: nothing to exit."
+    return True, None
+
+
+def _open_trades(tr, cfg, data_dir=None, can_exit=False, why_not=None):
     opens = tr.get("open_trades")
     if opens is None:                                 # state from an older bridge
         opens = [tr["active"]] if tr.get("active") else []
@@ -312,9 +749,11 @@ def _open_trades(tr, cfg):
                      f"capital {_rs(sum(a.get('capital_used') or 0 for a in opens))}" if opens else "none open"):
         return
     CL.note("newest first · premium = live bid of the strike (≈ estimated)")
+    _poll_pending(data_dir)
     if not opens:
         st.caption("No open paper trades.")
         return
+    st.markdown(EXIT_CSS, unsafe_allow_html=True)
     ncol = 3
     for i in range(0, len(opens), ncol):
         cols = st.columns(ncol)
@@ -329,7 +768,9 @@ def _open_trades(tr, cfg):
                      if a.get("origin") == "REPLAY" else "")
             flag = (f"<br><span style='color:{AMBER}'>⚠ {a['size_flag']}</span>" if a.get("size_flag") else "")
             t2 = (f" · T2 <b style='color:{GREEN}'>{_money(a.get('opt_t2'))}</b>" if cfg.get("use_t2") else "")
-            c.markdown(
+            sid = _safe(a.get("id"))
+            box = c.container(key=f"trig_card_{sid}")
+            box.markdown(
                 f"<div class='card' style='border-color:{colr};padding:10px 12px'>"
                 f"<div style='font-weight:800;color:{colr};font-size:16px'>{'CE' if up else 'PE'} · "
                 f"{a.get('option') or '-'}</div>"
@@ -352,6 +793,8 @@ def _open_trades(tr, cfg):
                 f"stop {a.get('fut_stop', 0):,.0f} | {a.get('spot_stop', 0):,.0f} · target "
                 f"{a.get('fut_t1', 0):,.0f} | {a.get('spot_t1', 0):,.0f} · live {a.get('live_pts', 0):+.0f} pts"
                 f"</span></div></div>", unsafe_allow_html=True)
+            with box:
+                _exit_controls(a, sid, data_dir, can_exit, why_not)
 
 
 def _triggers_table(tr, table, cfg, min_score):
@@ -482,17 +925,22 @@ def _tab_controls():
         CL.controls(TRIG_BLOCKS, "trig_all", whole_tab=True)
 
 
-def render(s, table, live_chart, min_score=0, trigger_cfg=None, data_dir=P.DATA_DIR):
+def render(s, table, live_chart=None, min_score=0, trigger_cfg=None, data_dir=P.DATA_DIR, status=None, chart_h=440,
+           every=5):
+    """The live Trade Triggers tab, top to bottom: Today dashboard (results panel, cumulative P&L, P&L by trigger,
+    strategy dashboard), the trades (open, closed table, triggers + trade cards, per strategy, shadow), key levels,
+    and the Overview's live chart. live_chart: unused (the old 5-min trigger chart), kept for callers."""
     if is_simulator(s):                               # LIVE only: today's live trades from the live journal
         st.markdown(f"<div class='hx-simnote'>🧪 {SIM_NOTE}</div>", unsafe_allow_html=True)
         tr = live_today_from_journal(os.path.join(data_dir, "trade_triggers.jsonl"), cfg=trigger_cfg)
+        _today_dashboard(None, tr, "live journal (the Simulator's trades are not shown)", data_dir)
         if not tr["signals"]:
             st.info(NO_TRADES_MSG)
             return
         cfg = tr["config"]
         _tab_controls()
-        _results_today(tr, table, cfg)
-        _open_trades(tr, cfg)
+        _open_trades(tr, cfg, data_dir, False, "The Simulator is running: no desk manages these live trades.")
+        _results_today(tr, table, cfg, compact=True)
         _triggers_table(tr, table, cfg, min_score)
         _scoreboard_today(tr, table)
         _shadow_today(tr, table)
@@ -502,11 +950,15 @@ def render(s, table, live_chart, min_score=0, trigger_cfg=None, data_dir=P.DATA_
     if not raw:
         st.info("The trade-trigger engine starts with the collector. Press ▶ Start (or ⟳ Restart) in the sidebar.")
         return
-    tr = today_only(raw)
-    if tr is None:                                    # another day's data (overnight / closed session / holiday)
+    import feeds
+    sday = s.get("session_date") or str(s.get("time_ist", ""))[:10]
+    tr = today_only(raw, sday or None)                # the session date of the live state
+    if tr is None:                                    # the engine has nothing for this session yet
+        _today_dashboard(s, {"day": sday}, None, data_dir)
         st.info(NO_TRADES_MSG)
         return
     cfg = tr.get("config") or {}
+    closed_note = None if sday == str(feeds.today_ist()) else "Market closed – last session"
 
     # 1. basis strip with the futures contract
     b = tr.get("basis")
@@ -545,35 +997,38 @@ def render(s, table, live_chart, min_score=0, trigger_cfg=None, data_dir=P.DATA_
         + "</div>", unsafe_allow_html=True)
 
     _tab_controls()
+    _today_dashboard(s, tr, closed_note, data_dir)                 # 1-4: Today panel, cumulative P&L, by trigger, by strategy
     if not tr.get("signals"):
         st.info(NO_TRADES_MSG)
-    else:
-        _results_today(tr, table, cfg)
-        _open_trades(tr, cfg)
+        kill_switches(tr, data_dir, *_exit_allowed(tr, status))     # blocking is possible before the first trade
+    else:                                                # 5: trades (unchanged sections)
+        _open_trades(tr, cfg, data_dir, *_exit_allowed(tr, status))
+        kill_switches(tr, data_dir, *_exit_allowed(tr, status))
+        _results_today(tr, table, cfg, compact=True)
         _triggers_table(tr, table, cfg, min_score)
         _scoreboard_today(tr, table)
         _shadow_today(tr, table)
 
-    # key levels and chart
-    left, right = st.columns([2, 5])
-    with left:
-        lv = tr.get("levels") or []
-        if not CL.header("trig_open_levels", f"Key levels ({len(lv)})", "futures and spot · nearest first"):
-            lv = None
-        if lv is None:
-            pass
-        elif lv:
-            ldf = pd.DataFrame(lv)[["level", "futures", "spot", "distance_pts", "kind"]]
-            ldf.columns = ["Level", "Futures", "Spot", "Distance (pts)", "Kind"]
-            sty = ldf.style.format({"Futures": "{:,.1f}", "Spot": "{:,.1f}", "Distance (pts)": "{:+.1f}"}).apply(
-                lambda r: [f"color:{GREEN if r['Distance (pts)'] < 0 else RED}" if k == "Distance (pts)" else ""
-                           for k in r.index], axis=1)
-            table(sty, height=min(35 * len(ldf) + 38, 640))
-        else:
-            st.caption("Levels appear once futures and spot prices are in.")
-    with right:
-        if CL.header("trig_open_chart", "Chart: 5-min futures with triggers", "▲ CE · ▼ PE · ○ skipped"):
-            CL.note("OI walls and max pain converted to futures")
-            live_chart()
+    # key levels
+    lv = tr.get("levels") or []
+    if not CL.header("trig_open_levels", f"Key levels ({len(lv)})", "futures and spot · nearest first"):
+        lv = None
+    if lv is None:
+        pass
+    elif lv:
+        ldf = pd.DataFrame(lv)[["level", "futures", "spot", "distance_pts", "kind"]]
+        ldf.columns = ["Level", "Futures", "Spot", "Distance (pts)", "Kind"]
+        sty = ldf.style.format({"Futures": "{:,.1f}", "Spot": "{:,.1f}", "Distance (pts)": "{:+.1f}"}).apply(
+            lambda r: [f"color:{GREEN if r['Distance (pts)'] < 0 else RED}" if k == "Distance (pts)" else ""
+                       for k in r.index], axis=1)
+        table(sty, height=min(35 * len(ldf) + 38, 640))
+    else:
+        st.caption("Levels appear once futures and spot prices are in.")
+    # 6: the Overview's simple live chart, with this tab's entries / exits (keys tt_live_chart_*)
+    if CL.header("trig_open_chart", "Live chart", "Nifty futures · VWAP · opening range · ▲▼ entries · ● exits "
+                 "(green win, red loss) · volume"):
+        import candle_chart
+        candle_chart.render_live_chart(s, "tt_live_chart", status=status, height=chart_h, every=every,
+                                       who="triggers")
     st.caption("Automatic paper trades from triggers.py (see STRATEGIES.md). No orders are placed. Charges are "
                "estimates: verify current rates on your broker's charges page. Not financial advice.")

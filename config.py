@@ -7,6 +7,10 @@ import os
 # Switch back to the normal limits with:  setx TESTING_MODE 0   (then restart the app). Default: on.
 TESTING_MODE = os.getenv("TESTING_MODE", "1") == "1"
 
+# Option chain tab: strikes shown above and below ATM (15 -> 31 rows incl. ATM). Display only: the strategy's
+# own chain (PCR, max pain, walls, engines) keeps its fixed width in feeds.py.
+STRIKES_EACH_SIDE = 15
+
 
 @dataclass
 class StrategyConfig:
@@ -48,6 +52,11 @@ class StrategyConfig:
     reward_risk: float = 2.0               # target = entry + 2R
     breakeven_at_r: float = 1.0            # move SL to entry at +1R
     trail_bar_minutes: int = 5             # then trail under each 5-min candle low of the option
+
+    # --- Position sizing (paper trades of Engine A, see strategy_sizing.py) ---
+    capital_per_trade: float = 50_000      # target rupees per trade
+    capital_buffer_pct: float = 10.0       # band around the target, both sides (5 or 10): 10 -> Rs 45,000-55,000
+    allow_one_lot_over_cap: bool = False   # 1 lot above the band: skip the trade (False) or take 1 lot, flagged (True)
 
     # --- Market constants ---
     strike_step: int = 50

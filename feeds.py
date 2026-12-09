@@ -1,6 +1,7 @@
 """Data sources. Each live-style feed yields events:
     {"ts": datetime, "spot": float, "fut": float, "fut_vol": float (volume since last event),
-     "fut_buy_qty": float, "fut_sell_qty": float, "chain": analytics.Chain}
+     "fut_buy_qty": float, "fut_sell_qty": float, "chain": analytics.Chain,
+     "chain_wide": analytics.Chain (optional: same legs, wider strike range, for the option chain tab only)}
 SimulatedFeed = imaginary market for testing.  KiteFeed = real Zerodha data (needs Kite Connect).
 load_snapshot_csv = a one-off chain, e.g. typed in from a Kite screenshot.
 """
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, date, timezone
 
 import analytics as A
 import greeks as G
-from config import StrategyConfig
+from config import StrategyConfig, STRIKES_EACH_SIDE
 
 IST_OPEN = (9, 15)
 IST_CLOSE = (15, 30)
@@ -94,6 +95,7 @@ class SimulatedFeed:
             self.oi_prev[(k, "CE")], self.oi_prev[(k, "PE")] = ce, pe
             self.oi[(k, "CE")], self.oi[(k, "PE")] = ce, pe
         self.trend, self.trend_left = 0.0, 0
+        self.px_prev = {}          # (strike, side) -> option "previous close", set on the first tick (display only)
 
     def _years_left(self, ts):
         close = ts.replace(hour=15, minute=30, second=0)
@@ -133,25 +135,37 @@ class SimulatedFeed:
 
             t = self._years_left(ts)
             chain = A.Chain(spot=self.spot)
+            wide = A.Chain(spot=self.spot)             # option chain tab only (same legs, more strikes)
+            n_wide = max(self.n, STRIKES_EACH_SIDE)
             for k in self.strikes:
-                if abs(k - atm) > self.n * cfg.strike_step:
+                if abs(k - atm) > n_wide * cfg.strike_step:
                     continue
+                core = abs(k - atm) <= self.n * cfg.strike_step   # the strategy's strikes (draw from rng as before)
                 legs = {}
                 for s in ("CE", "PE"):
                     iv = self._iv(k)
                     px = max(0.05, G.bs_price(self.spot, k, t, iv, cfg.risk_free_rate, cfg.dividend_yield, s))
                     px = round(px * 20) / 20
-                    half = max(0.05, round(px * rng.uniform(0.0008, 0.003) * 20) / 20)
+                    # display-only strikes use a fixed spread so the seeded random sequence (the day) is unchanged
+                    frac = rng.uniform(0.0008, 0.003) if core else 0.002
+                    half = max(0.05, round(px * frac * 20) / 20)
                     g = G.full_greeks(px, self.spot, k, t, cfg.risk_free_rate, cfg.dividend_yield, s)
+                    if (k, s) not in self.px_prev:     # yesterday's close ~ price at the previous close spot
+                        self.px_prev[(k, s)] = round(max(0.05, G.bs_price(
+                            self.prev_close, k, t + 1 / 365, iv, cfg.risk_free_rate, cfg.dividend_yield, s)) * 20) / 20
+                    oi_k, oi_p = self.oi[(k, s)], self.oi_prev[(k, s)]
                     legs[s] = A.Leg(ltp=px, bid=round(px - half, 2), ask=round(px + half, 2),
-                                    oi=self.oi[(k, s)], oi_prev=self.oi_prev[(k, s)],
+                                    oi=oi_k, oi_prev=oi_p,
+                                    volume=round(3 * abs(oi_k - oi_p) + 0.02 * oi_p),   # synthetic, deterministic
                                     buy_qty=1e5 * (1 + (tilt if s == "CE" else -tilt)),
                                     sell_qty=1e5 * (1 - (tilt if s == "CE" else -tilt)),
-                                    symbol=f"NIFTY {k} {s}", **g)
-                chain.strikes[k] = legs
+                                    symbol=f"NIFTY {k} {s}", prev_close=self.px_prev[(k, s)], **g)
+                wide.strikes[k] = legs
+                if core:
+                    chain.strikes[k] = legs
             yield {"ts": ts, "spot": self.spot, "fut": fut, "fut_vol": vol,
                    "fut_bid": round(fut - 0.05, 2), "fut_ask": round(fut + 0.05, 2),
-                   "fut_buy_qty": buy_q, "fut_sell_qty": sell_q, "chain": chain}
+                   "fut_buy_qty": buy_q, "fut_sell_qty": sell_q, "chain": chain, "chain_wide": wide}
             ts += timedelta(seconds=self.step)
 
 
@@ -338,7 +352,8 @@ class UpstoxFeed:
                      bid=md.get("bid_price") or None, ask=md.get("ask_price") or None,
                      buy_qty=md.get("bid_qty"), sell_qty=md.get("ask_qty"),
                      iv=(iv / 100 if iv and iv > 3 else iv), delta=g.get("delta"), gamma=g.get("gamma"),
-                     theta=g.get("theta"), vega=g.get("vega"), symbol=f"NIFTY {k} {kind}")
+                     theta=g.get("theta"), vega=g.get("vega"), symbol=f"NIFTY {k} {kind}",
+                     prev_close=md.get("close_price") or None)
 
     def fetch(self):
         """One poll: the option chain + Nifty futures quote, as an event (None if Upstox gave nothing)."""
@@ -351,12 +366,18 @@ class UpstoxFeed:
             return None
         atm = round(spot / self.cfg.strike_step) * self.cfg.strike_step
         chain = A.Chain(spot=spot)
-        for r in rows:
+        wide = A.Chain(spot=spot)                  # option chain tab only: same legs, more strikes
+        n_wide = max(self.n, STRIKES_EACH_SIDE)
+        for r in rows:                             # /option/chain returns every strike of the expiry
             k = int(r["strike_price"])
+            if abs(k - atm) > n_wide * self.cfg.strike_step:
+                continue
+            legs = {"CE": self._leg(r.get("call_options", {}), "CE", k),
+                    "PE": self._leg(r.get("put_options", {}), "PE", k)}
+            wide.strikes[k] = legs
             if abs(k - atm) > self.n * self.cfg.strike_step:
                 continue
-            chain.strikes[k] = {"CE": self._leg(r.get("call_options", {}), "CE", k),
-                                "PE": self._leg(r.get("put_options", {}), "PE", k)}
+            chain.strikes[k] = legs
             for side, part in (("CE", "call_options"), ("PE", "put_options")):
                 ik = (r.get(part) or {}).get("instrument_key")
                 if ik:
@@ -371,7 +392,8 @@ class UpstoxFeed:
                 "fut_bid": fbid, "fut_ask": fask,
                 "fut_vwap_exchange": fq.get("average_price"), "fut_close": (fq.get("ohlc") or {}).get("close"),
                 "fut_buy_qty": fq.get("total_buy_quantity"), "fut_sell_qty": fq.get("total_sell_quantity"),
-                "fut_oi": fq.get("oi"), "fut_depth": fq.get("depth"), "pcr_upstox": rows[0].get("pcr") if rows else None, "chain": chain}
+                "fut_oi": fq.get("oi"), "fut_depth": fq.get("depth"), "pcr_upstox": rows[0].get("pcr") if rows else None, "chain": chain,
+                "chain_wide": wide}
 
     def __iter__(self):
         import time

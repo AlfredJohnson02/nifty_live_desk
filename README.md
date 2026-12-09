@@ -23,6 +23,7 @@ streamlit run app.py
 
 ## 2. Test first (any day, no login)
 Sidebar → **Simulator (practice)** → speed 30 → **▶ Start**. A synthetic day plays fast so you can check every section.
+Tests: `python -m pytest -q` and `python test_triggers.py`.
 
 ## 3. Upstox API setup (once — skip if already done for the old project)
 1. Upstox → Developer Apps (account.upstox.com/developer/apps) → **New App**.
@@ -61,7 +62,24 @@ Four views at the top right; key numbers and the current suggestion stay on ever
   price chart with VWAP / opening range / POC / value area and the volume profile
 - **Order flow & footprint**: candle delta, CVD, session POC, value area, divergence; price + profile + delta/CVD chart; footprint grid
 - **Option chain**: support/resistance walls, OI shift, chain table (OI shaded by size), OI and change-in-OI, IV smile
-- **Trades & Claude**: today's trades, alerts, Claude's latest view
+- **Trades & Claude** (Engine A, `strategy.py`; option buying, paper trades only). See below.
+
+## Trades & Claude tab (Engine A)
+**Part A, current session.** Heading `Session: Friday, 4 December 2026` (the session's India date, never the PC
+clock); after hours a grey note says the last session is shown, rebuilt from saved data (Claude and alerts off).
+Below it, one self-updating board (no page reruns, so zoom / expanded rows stay): pulsing LIVE / CLOSED badge with
+"last update Xs ago", the day's net in large green / red, KPI tiles (trades, win-rate ring, net, capital deployed,
+peak capital in use, charges, average R), the open trade card (lots × 65, capital, live premium, unrealised ₹ and R,
+a stop-to-target progress bar, premium sparkline with the stop's steps), the session chart (candles, VWAP, opening
+range, ▲▼ entries, ● exits, the open trade's SL / target), a trade timeline, cumulative net P&L, the trades table
+(click a row for its card) and an alerts / activity feed with Claude's latest view. Numbers count and flash when they
+change; toasts on live entries / stop moves / exits (never for a replay). Respects "reduce motion".
+**Part B, history and analysis.** Filters (quick ranges, date range, day, CE/PE, exit reason, Claude verdict,
+origin: LIVE only by default; Simulator data behind its own toggle), range KPIs (net, win rate, profit factor,
+expectancy, max drawdown, best / worst day), a calendar heatmap (click a day), the all-days table with totals, day
+detail (KPIs, plain-English summary, trades with cards, session chart), analysis charts (equity + drawdown, daily
+bars, R histogram, win / loss / square-off donut, by entry hour, CE vs PE, by exit reason, Claude vs rules-only,
+by confirmations) and downloads (day Excel, range Excel, CSV). Every block can be minimised (remembered).
 
 ## Sidebar
 - **Data source** can be switched any time: pick it and press **⟳ Restart** (or ■ Stop, then ▶ Start)
@@ -70,8 +88,25 @@ Four views at the top right; key numbers and the current suggestion stay on ever
 - **Candle timeframe** 1, 2, 3, 5, 10, 15 or 30 minutes (charts and footprint)
 
 ## Settings
-`config.py`: lot size 65, max 3 trades, stop after 2 losses, no entries after 14:45, square off 15:15.
-Files written in this folder: `.upstox_token`, `data/` (live_state.json, footprint CSVs).
+`config.py`: lot size 65, max 3 trades, stop after 2 losses, no entries after 14:45, square off 15:15
+(TESTING_MODE, on by default: no limits, entries until 15:00, square off 15:20).
+
+Engine A paper sizing (`StrategyConfig`, also in the sidebar under **Trades & Claude: capital per trade**):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `capital_per_trade` | 50000 | Target rupees per trade |
+| `capital_buffer_pct` | 10 | Band around the target (5 or 10): with 10, ₹45,000 to ₹55,000 |
+| `allow_one_lot_over_cap` | False | 1 lot above the band: skip (False) or take 1 lot, flagged (True) |
+
+Lots = floor(upper ÷ (premium × 65)); below the lower limit is taken but flagged. Net = gross − estimated charges
+(`triggers.estimate_charges`). Sizing never changes Engine A's entries, stops, 1:2 target or exits.
+
+Files written in this folder: `.upstox_token`, `data/` (live_state.json, footprint CSVs, and for Engine A:
+`strategy_journal.jsonl` / `strategy_journal_SIM.jsonl` — every ENTRY, SL_MOVED, EXIT, SKIPPED and CLAUDE_VIEW with
+origin LIVE or REPLAY, live records always win over a replay — and the per-day archives
+`strategy_history/<date>/` / `strategy_history_SIM/<date>/` with trades.csv, summary.json, journal.jsonl).
+`reset_history.py` backs these up and removes them with the rest of the history.
 
 ## Troubleshooting
 - "Set UPSTOX_API_KEY..." in the sidebar → keys not set, or the terminal wasn't reopened after `setx`.

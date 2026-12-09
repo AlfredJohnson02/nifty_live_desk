@@ -22,6 +22,7 @@ class Leg:
     vega: Optional[float] = None
     token: Optional[int] = None
     symbol: str = ""
+    prev_close: Optional[float] = None    # option's previous-day close (for price change / OI build-up labels)
 
     @property
     def doi(self):

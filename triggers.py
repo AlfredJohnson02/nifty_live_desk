@@ -855,6 +855,7 @@ class TriggerEngine:
         self.origin = "LIVE"                       # "REPLAY" while catching up on earlier minutes
         self.session_key = "LIVE"                  # written to the journal (Simulator: "SIM-<seed>")
         self.skip_until: Optional[datetime] = None # minutes up to here were already handled by an earlier run
+        self.entry_gate: Optional[Callable[[datetime], bool]] = None   # True = new entries blocked (trade_block.py)
 
     @property
     def active(self) -> Optional[Signal]:
@@ -1013,6 +1014,8 @@ class TriggerEngine:
         for sig in created:
             if tblock:                                 # still recorded, so late / early signals can be studied
                 self._skip(sig, tblock)
+            elif sig.status != "SKIPPED" and self.entry_gate is not None and self.entry_gate(s.now):
+                self._skip(sig, "Blocked – not taken")  # kill switch: "Block further trades today"
             elif sig.status == "SKIPPED":              # could not be planned: reason kept
                 sig.skip_reason = sig.exit_reason
             else:

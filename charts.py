@@ -1,4 +1,5 @@
 """Chart builders shared by the Streamlit page (app.py) and the live chart server (livechart.py)."""
+import math
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -166,18 +167,39 @@ def k(x, d=1):
     return f"{x:.0f}"
 
 
-def footprint_figure(s, height=None, tf=1, n_bars=12):
-    """Footprint heatmap, or None before the first candle has any levels."""
-    bars = regroup_flow(s["flow"]["bars"], tf)[-n_bars:]
+def footprint_figure(s, height=None, tf=1, n_bars=12, *, row=5, cell="sxb", ratio=3, window=None, delta=False,
+                     cvd=False):
+    """Footprint heatmap, or None before the first candle has any levels.
+    The optional keywords only add adjustments; with their defaults the chart is the original one:
+      window      ("HH:MM", "HH:MM"): today's bars in that time window instead of the last n_bars
+      row         price row in points (5 = the collector's levels; 10 / 25 merge whole 5-point levels)
+      cell        "sxb" sell × buy (original), "delta" or "vol" (total volume) as the cell text
+      ratio       imbalance mark ▲▼ when one side is >= ratio × the other (original 3)
+      delta, cvd  a delta-bar / CVD panel under the footprint (same time axis)"""
+    if window:
+        import footprint_chart as _FC
+        a_, b_ = window
+        bars = [b for b in regroup_flow(_FC.today_bars(s), tf) if a_ <= b["t"] <= b_]
+    else:
+        bars = regroup_flow(s["flow"]["bars"], tf)[-n_bars:]
+    row = row if row in (5, 10, 20, 25) else 5
     cells = {}
     for b in bars:
         for p, (bv, sv) in b["levels"].items():
-            cells[(b["t"], float(p))] = (bv, sv)
+            p = float(p) if row == 5 else float(math.floor(float(p) / row + 1e-9) * row)
+            c0 = cells.get((b["t"], p), (0, 0))
+            cells[(b["t"], p)] = (c0[0] + bv, c0[1] + sv)
     if not cells:
         return None
     prices = sorted({p for _, p in cells}, reverse=True)
     xs = [b["t"] for b in bars]
-    poc = {b["t"]: b["poc"] for b in bars}
+    if row == 5:
+        poc = {b["t"]: b["poc"] for b in bars}
+    else:                                            # the busiest merged row of each bar
+        poc = {}
+        for (t, p), (bv, sv) in cells.items():
+            if t not in poc or bv + sv > sum(cells[(t, poc[t])]):
+                poc[t] = p
     z, txt = [], []
     for p in prices:
         zr, tr = [], []
@@ -187,30 +209,54 @@ def footprint_figure(s, height=None, tf=1, n_bars=12):
                 zr.append(None)
                 tr.append("")
                 continue
-            mark = " ▲" if bv >= 3 * max(sv, 1) else " ▼" if sv >= 3 * max(bv, 1) else ""
+            mark = " ▲" if bv >= ratio * max(sv, 1) else " ▼" if sv >= ratio * max(bv, 1) else ""
             if poc.get(t) == p:
                 mark += " ●"
             zr.append(bv - sv)
-            tr.append(f"{k(sv)} × {k(bv)}{mark}")
+            body = (f"{'+' if bv >= sv else ''}{k(bv - sv)}" if cell == "delta" else k(bv + sv) if cell == "vol"
+                    else f"{k(sv)} × {k(bv)}")
+            tr.append(body + mark)
         z.append(zr)
         txt.append(tr)
     lim = max(max(abs(v) for r in z for v in r if v is not None), 1)
-    hm = go.Figure(go.Heatmap(
+    cell_name = {"delta": "delta", "vol": "volume"}.get(cell, "sell × buy")
+    heat = go.Heatmap(
         z=z, x=xs, y=[f"{p:,.0f}" for p in prices], text=txt, texttemplate="%{text}", textfont=dict(size=12.5, color=INK),
         zmin=-lim, zmax=lim, zmid=0, hoverongaps=False, xgap=2, ygap=2,
         colorscale=[[0, "#f87171"], [0.5, "#111111"], [1, "#4ade80"]],
         colorbar=dict(title=dict(text="Delta", font=dict(size=11)), thickness=12, len=0.8),
-        hovertemplate="%{x} @ %{y}<br>sell × buy  %{text}<br>delta %{z:,.0f}<extra></extra>"))
-    tidy(hm, height or min(max(450, 34 * len(prices) + 80), 1600), legend=False, top=30)
+        hovertemplate=f"%{{x}} @ %{{y}}<br>{cell_name}  %{{text}}<br>delta %{{z:,.0f}}<extra></extra>")
+    panel = delta or cvd
+    h = height or min(max(450, 34 * len(prices) + 80), 1600) + (170 if panel else 0)
+    if panel:
+        hm = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.8, 0.2], vertical_spacing=0.03,
+                           specs=[[{}], [{"secondary_y": True}]])
+        hm.add_trace(heat, row=1, col=1)
+        if delta:
+            hm.add_trace(go.Bar(x=xs, y=[b["delta"] for b in bars], name="delta", showlegend=False,
+                                marker=dict(color=[GREEN if b["delta"] >= 0 else RED for b in bars], line=dict(width=0)),
+                                hovertemplate="%{x} delta %{y:,.0f}<extra></extra>"), row=2, col=1)
+        if cvd:
+            hm.add_trace(go.Scatter(x=xs, y=[b["cvd"] for b in bars], mode="lines+markers", name="CVD",
+                                    showlegend=False, line=dict(color="#93c5fd", width=1.8), marker=dict(size=4),
+                                    hovertemplate="%{x} CVD %{y:,.0f}<extra></extra>"),
+                         row=2, col=1, secondary_y=bool(delta))
+        hm.update_yaxes(title_text="Δ / CVD" if delta and cvd else ("Δ" if delta else "CVD"), tickformat=".2s",
+                        title_font=dict(size=11, color=MUTED), row=2, col=1)
+        hm.update_traces(colorbar=dict(len=0.75, y=0.6), selector=dict(type="heatmap"))
+    else:
+        hm = go.Figure(heat)
+    tidy(hm, h, legend=False, top=30)
     hm.update_layout(hovermode="closest")
     hm.update_xaxes(type="category", side="top", showgrid=False)
-    hm.update_yaxes(type="category", showgrid=False)
+    hm.update_yaxes(type="category", showgrid=False, row=1, col=1) if panel else         hm.update_yaxes(type="category", showgrid=False)
+    yref = "y domain" if panel else "paper"
     est = [i for i, b in enumerate(bars) if b.get("est")]
     for i in est:                                    # rebuilt from a candle: greyed out
-        hm.add_shape(type="rect", xref="x", yref="paper", x0=i - 0.5, x1=i + 0.5, y0=0, y1=1, line_width=0,
+        hm.add_shape(type="rect", xref="x", yref=yref, x0=i - 0.5, x1=i + 0.5, y0=0, y1=1, line_width=0,
                      fillcolor="rgba(156,163,175,0.30)", layer="above")
     if est:
-        hm.add_annotation(x=est[0] - 0.5, y=0, yref="paper", xanchor="left", yanchor="top", showarrow=False,
+        hm.add_annotation(x=est[0] - 0.5, y=0, yref=yref, xanchor="left", yanchor="top", showarrow=False,
                           text="greyed = estimated from the 1-min candle (the desk was off): all volume at the "
                                "close, delta from the close's position in the range",
                           font=dict(size=11, color=MUTED))

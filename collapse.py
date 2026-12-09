@@ -1,4 +1,4 @@
-"""Collapsible blocks for the two trigger tabs (display only).
+"""Collapsible blocks for the two trigger tabs and the Trades & Claude tab (display only).
 
 Each block's open/closed state lives in st.session_state under a stable key (e.g. "hist_open_trades"). These are
 plain keys, not widget keys, so Streamlit keeps them through auto-refreshes, reruns and tab switches. They're also
@@ -12,7 +12,7 @@ import os
 import streamlit as st
 
 PREFS_PATH = P.data("ui_prefs.json")
-PREFIXES = ("hist_open_", "trig_open_")
+PREFIXES = ("hist_open_", "trig_open_", "strat_open_")       # strat_open_: the Trades & Claude tab
 
 
 def _load():

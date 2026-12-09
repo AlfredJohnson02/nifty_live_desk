@@ -6,6 +6,8 @@
 In the sidebar: log in to Upstox (once each morning), then press Start. Weekends: choose the Simulator.
 Everything shown is a rule-based reading of the data for your own decisions, not financial advice.
 """
+import os
+import sys
 import time
 from datetime import datetime, time as dtime
 
@@ -17,16 +19,26 @@ import plotly.io as pio
 import streamlit as st
 from plotly.subplots import make_subplots
 
+import candle_chart
+import devreload
+devreload.reload_changed()                 # display modules updated since the app started (no restart needed)
 import collector as C
 import footprint_view
 import history_store as HS
 import reset_history as RH
 import livechart
 import profile_view
+import strategy_view
+import trades_history_view
+import trades_live_view
+import trigger_history_view
 import triggers_view
 import history_view
 import triggers as TRIG
+import oi_analysis as OIA
+from config import STRIKES_EACH_SIDE
 from charts import tidy, regroup_flow, footprint_figure
+import charts as charts_mod
 
 # ----------------------------------------------------------------------------- look and feel
 GREEN, RED, AMBER, BLUE, NAVY = "#22c55e", "#ef4444", "#f59e0b", "#3b82f6", "#93c5fd"
@@ -96,7 +108,7 @@ if not (hasattr(col, "trigger_cfg") and hasattr(col, "profile_cfg") and hasattr(
     importlib.reload(C)
     get_collector.clear()
     col = get_collector()
-livechart.start(lambda: col.state, running=lambda: col.running())
+livechart.start(lambda: col.state, running=lambda: col.running(), status=lambda: col.status)
 
 
 def show(fig, key):
@@ -176,7 +188,37 @@ if src.startswith("Sim"):
 
 b1, b2 = st.sidebar.columns(2)
 running = col.running()
+ENGINE_MODULES = ("trade_block", "paper_exit", "desk_commands", "history_store", "paper_results", "triggers",
+                  "trigger_bridge", "strategy_journal", "state", "strategy", "collector")
+
+
+def fresh_collector(old):
+    """⟳ Restart / ▶ Start after a code update: the desk's engine modules are reloaded (in dependency order) and a
+    NEW Collector is built, so the desk really runs the current code (a cached Collector keeps its old methods, and
+    the engines' modules are never hot-reloaded while they run). Sidebar settings carry over."""
+    import importlib
+    files = [sys.modules[m].__file__ for m in ENGINE_MODULES if m in sys.modules]
+    newest = max((os.path.getmtime(f) for f in files), default=0)
+    if newest <= getattr(old, "created", 0) and getattr(old, "CODE_VERSION", 0) == getattr(C.Collector, "CODE_VERSION", 0):
+        return old
+    try:
+        old.stop()
+    except Exception:
+        pass
+    for m in ENGINE_MODULES:
+        if m in sys.modules:
+            importlib.reload(sys.modules[m])
+    get_collector.clear()
+    new = get_collector()
+    for k in ("trigger_cfg", "profile_cfg"):
+        if hasattr(old, k):
+            setattr(new, k, getattr(old, k))
+    print(f"[app] desk code updated: new collector (code {new.CODE_VERSION})")
+    return new
+
+
 if btn(b1, "⟳ Restart" if running else "▶ Start", type="primary"):
+    col = fresh_collector(col)
     col.start("upstox" if src.startswith("Upstox") else "sim", claude=use_claude, speed=float(speed),
               seed=sim_seed, start_at=sim_start)
     time.sleep(0.3)
@@ -223,7 +265,8 @@ refresh_label = _fmt_secs(refresh_s)
 tf = st.sidebar.select_slider("Candle timeframe (minutes)", [1, 2, 3, 5, 10, 15, 30], value=1)
 n_candles = st.sidebar.slider("Price chart: candles shown", 20, 375, 150, step=5)
 chart_h = st.sidebar.slider("Chart height (pixels)", 500, 1600, 850, step=50)
-n_strikes = st.sidebar.slider("Option chain: strikes each side of ATM", 4, 12, 8)
+n_strikes = st.sidebar.slider("Option chain: strikes each side of ATM", 4, max(STRIKES_EACH_SIDE, 12), STRIKES_EACH_SIDE,
+                              help="Default and maximum: STRIKES_EACH_SIDE in config.py")
 n_bars = st.sidebar.slider("Footprint: candles shown", 5, 40, 12)
 with st.sidebar.expander("Trade triggers settings"):
     tc = col.trigger_cfg                    # shared with the running engine: changes apply from the next candle
@@ -265,10 +308,24 @@ with st.sidebar.expander("Trade triggers settings"):
     tc.basis_max_dev = st.number_input("Basis warning: max gap from fair (pts)", 10.0, 500.0,
                                        float(tc.basis_max_dev), 5.0)
     trig_min_score = st.slider("Show triggers with score at least", 0, 100, 0, 5)
+with st.sidebar.expander("Trades & Claude: capital per trade"):
+    sc = col.cfg.strategy                   # shared with the running Engine A: applies from its next trade
+    st.caption("Paper sizing for Engine A (option buying only, paper trades). Lots = floor(upper limit ÷ "
+               f"(premium × {sc.lot_size})). The entries, stops, 1:2 target and exits don't change.")
+    sc.capital_per_trade = float(st.number_input("Capital per trade (target), Rs", 5000, 1000000,
+                                                 int(sc.capital_per_trade), 5000, key="sa_cap"))
+    sc.capital_buffer_pct = float(st.radio("Band around the target", [5, 10], horizontal=True,
+                                           index=0 if int(sc.capital_buffer_pct) == 5 else 1, key="sa_buf",
+                                           format_func=lambda v: f"±{v}%"))
+    _lo, _hi = sc.capital_per_trade * (1 - sc.capital_buffer_pct / 100), sc.capital_per_trade * (1 + sc.capital_buffer_pct / 100)
+    st.caption(f"Band: Rs {TRIG.inr(_lo)} to Rs {TRIG.inr(_hi)} per trade. Below the band: taken, flagged.")
+    sc.allow_one_lot_over_cap = st.toggle("If 1 lot costs more than the upper limit, take 1 lot (flagged)",
+                                          value=bool(sc.allow_one_lot_over_cap), key="sa_over",
+                                          help="Off: the trade is skipped and the reason is saved in the journal.")
 with st.sidebar.expander("Reset history"):
     _start = HS.start_date(col.data_dir)
     st.caption("Start the paper-trading test fresh from today. Everything recorded so far (trade triggers, paper "
-               "trades, History archives, daily results, saved minute and order-flow data, the last desk state, "
+               "trades, Engine A (Trades & Claude) journal and history, History archives, daily results, saved minute and order-flow data, the last desk state, "
                "Claude's past views) is first zipped into backups/, then removed. Kept: the Upstox login, settings, "
                "and data/profile_history (market data for the Market Profile). The desk is stopped first."
                + (f" History currently starts on {_start}." if _start else ""))
@@ -465,33 +522,202 @@ def candidates(s):
 
 
 def order_flow_view(s):
-    fl = s["flow"]
-    bars = regroup_flow(fl["bars"], tf)
-    if not bars:
-        st.info("Order-flow candles appear after the first minute of data.")
+    """Order flow & footprint: 1) price + volume profile + order flow (self-updating chart, controls below);
+    2) the live footprint (same component as the Volume Footprint tab, its own settings). s may be None (desk
+    stopped): both charts then show the last saved session (livechart / footprint_chart.saved_state)."""
+    import chart_controls as CCTL
+    import footprint_chart as FCH
+    src = s if (s and candle_chart.live_candles(s)) else FCH.saved_state(col.data_dir)
+    if not src:
+        st.info("No futures data yet: the charts start with the first ticks after 09:15.")
         return
-    va = fl.get("value_area") or {}
-    last = bars[-1]
-    div = fl.get("divergence")
-    kpis([
-        kpi(f"Last {tf}m candle delta", k(last["delta"]), f"{last['delta_pct']:+.0f}% of its volume",
-            "up" if last["delta"] > 0 else "down"),
-        kpi("CVD (day)", k(fl.get("cvd")), "buyers ahead" if (fl.get("cvd") or 0) > 0 else "sellers ahead",
-            "up" if (fl.get("cvd") or 0) > 0 else "down"),
-        kpi("Session POC", num(va.get("poc"), "{:,.0f}"), "most traded price"),
-        kpi("Value area (70%)", f"{va['val']:,.0f} – {va['vah']:,.0f}" if va else "-",
-            f"width {va['vah'] - va['val']:.0f} pts" if va else None),
-        kpi("Divergence (10 candles)", div or "none", "price vs CVD", "warn" if div else ""),
-    ])
-    sec("Price, volume profile and order flow", f"Nifty futures · {tf}-min candles · last {n_candles}")
-    livechart.render(int(chart_h * 1.25), refresh_s, True, tf, n_candles)
-    sec("Footprint", f"sell × buy at each price · ▲▼ imbalance ≥3x · ● candle POC · last {n_bars} × {tf}-min")
-    fp = footprint_figure(s, tf=tf, n_bars=n_bars)          # height grows with the number of price rows
+    day = src.get("session_date") or str(src.get("time_ist", ""))[:10]
+    if src is not s or candle_chart._closed(s, col.status):
+        st.markdown(strategy_view.CSS, unsafe_allow_html=True)
+        st.markdown(f"<div class='sa-closed'>Market closed – last session ({SC_short(day)})</div>",
+                    unsafe_allow_html=True)
+    sec("Price, volume profile and order flow", "Nifty futures · from 09:15 · levels, profile and panels: see below")
+    v = CCTL.values("of")
+    livechart.render(int(chart_h * 1.25), refresh_s, False, v["tf"], 0, kind="orderflow", extra=CCTL.query("of"))
+    CCTL.render("of", latest=(candle_chart.live_candles(src) or [{"t": "15:30"}])[-1]["t"])
+    # the ORIGINAL footprint (charts.footprint_figure, as in commit 4ba1a9b), now self-updating so zoom / pan stay,
+    # with adjustments below it (keys fpc_*)
+    fv = CCTL.footprint_values("fpc", tf, n_bars)
+    sec("Footprint", f"{CCTL.FP_CELLS[fv['cell']]} at each price · ▲▼ imbalance ≥{fv['ratio']}x · ● candle POC · "
+                     f"{fv['w0']}–{fv['w1']}{' (following live)' if fv['follow'] else ''} · {fv['tf']}-min · "
+                     f"{fv['row']}-pt rows")
+    fq = CCTL.footprint_query("fpc", tf, n_bars)
+    try:
+        q = dict(x.split("=", 1) for x in fq.split("&"))
+        fp = livechart.footprint_adjusted(charts_mod, src, None, fv["tf"], q)
+    except Exception:
+        fp = None
     if fp is None:
         st.info("The footprint appears after the first candle closes.")
     else:
-        show(fp, "footprint")
+        fp_h = int(-(-fp.layout.height // 100) * 100)          # in 100 px steps: the frame is rarely re-created
+        livechart.render(fp_h, refresh_s, False, fv["tf"], 0, kind="footprint", extra=fq)
+    CCTL.render_footprint("fpc", latest=(candle_chart.live_candles(src) or [{"t": "15:30"}])[-1]["t"], tf=tf,
+                          n_bars=n_bars)
     st.caption("Order flow is estimated from 1–2 s snapshots (no exchange buy/sell flag). Use it to confirm, not alone.")
+
+
+def SC_short(day):
+    import strategy_charts as _SC
+    return _SC.short_date(day)
+
+
+CALL_C, PUT_C = OIA.CALL_COLOUR, OIA.PUT_COLOUR          # option chain tab: calls green, puts red
+
+CHAIN_CSS = """<style>
+.ocx-wrap {max-height: 770px; overflow-y: auto; border:1px solid #2a2a2a; border-radius:10px;}
+table.ocx {width:100%; border-collapse:separate; border-spacing:0; font-size:12.5px; font-variant-numeric:tabular-nums;}
+table.ocx td, table.ocx th {padding:2px 7px; line-height:1.35; text-align:right; white-space:nowrap;
+    border-bottom:1px solid #1c1c1c;}
+table.ocx th {position:sticky; z-index:2; font-weight:700; font-size:11px; text-transform:uppercase;
+    letter-spacing:.04em; color:#f3f4f6;}
+table.ocx tr.g th {top:0; height:20px; font-size:11.5px; text-align:center;}
+table.ocx tr.h th {top:22px; height:20px;}
+table.ocx td.k, table.ocx th.k {text-align:center;}
+</style>"""
+
+
+def _vol(x):
+    """Volume: '–' when Upstox sent none for the strike."""
+    return "–" if x is None or (isinstance(x, float) and pd.isna(x)) else k(x)
+
+
+def _sk(v):
+    return ("+" if (v or 0) > 0 else "") + k(v)
+
+
+def chain_table_html(rows, atm, spot, walls, heavy):
+    """Compact HTML option chain (31 rows fit one screen; sticky header if not): calls green, puts red."""
+    cols = [("CE", "oi", "OI"), ("CE", "doi", "ΔOI"), ("CE", "volume", "Vol"), ("CE", "iv", "IV"),
+            ("CE", "delta", "Δ"), ("CE", "theta", "Θ"), ("CE", "ltp", "LTP"), (None, "strike", "Strike"),
+            ("PE", "ltp", "LTP"), ("PE", "theta", "Θ"), ("PE", "delta", "Δ"), ("PE", "iv", "IV"),
+            ("PE", "volume", "Vol"), ("PE", "doi", "ΔOI"), ("PE", "oi", "OI")]
+    fmt = {"oi": k, "doi": _sk, "volume": _vol, "iv": lambda v: num(v, "{:.1f}"), "delta": lambda v: num(v, "{:.2f}"),
+           "theta": lambda v: num(v, "{:.1f}"), "ltp": lambda v: num(v, "{:.2f}")}
+    oi_max = {sd: max([(r.get(sd) or {}).get("oi") or 0 for r in rows] + [1]) for sd in ("CE", "PE")}
+    oi_rgb = {"CE": "22,163,74", "PE": "220,38,38"}
+    head_bg = {"CE": "#14532d", "PE": "#7f1d1d", None: "#161616"}
+    html = [CHAIN_CSS, "<div class='ocx-wrap'><table class='ocx'><thead>",
+            f"<tr class='g'><th colspan='7' style='background:{head_bg['CE']};color:{CALL_C}'>Calls (CE)</th>"
+            f"<th class='k' style='background:#161616'></th>"
+            f"<th colspan='7' style='background:{head_bg['PE']};color:{PUT_C}'>Puts (PE)</th></tr><tr class='h'>"]
+    for sd, _, lab in cols:
+        cls = " class='k'" if sd is None else ""
+        html.append(f"<th{cls} style='background:{head_bg[sd]}'>{lab}</th>")
+    html.append("</tr></thead><tbody>")
+    for r in rows:
+        kk = r["strike"]
+        tr = []
+        for sd, f, _ in cols:
+            if sd is None:
+                css, txt = "background-color:#161616;font-weight:700;", f"{kk:,.0f}"
+                cls = " class='k'"
+            else:
+                v = (r.get(sd) or {}).get(f)
+                txt, css, cls = fmt[f](v), "", ""
+                if (sd == "CE" and kk < spot) or (sd == "PE" and kk > spot):      # in the money
+                    css = "background-color:#052e16;" if sd == "CE" else "background-color:#2a0a0a;"
+                if f == "oi" and v is not None:
+                    css = f"background-color:rgba({oi_rgb[sd]},{0.08 + 0.42 * v / oi_max[sd]:.2f});"
+                if f == "doi" and kk in heavy.get(sd, ()):                           # heavy fresh writing
+                    css += "color:#f59e0b;font-weight:700;"
+            if kk == atm:
+                css += "background-color:#422006;font-weight:700;"
+            elif kk in walls:
+                css += "font-weight:700;"
+            tr.append(f"<td{cls} style='{css}'>{txt}</td>")
+        html.append("<tr>" + "".join(tr) + "</tr>")
+    html.append("</tbody></table></div>")
+    return "".join(html)
+
+
+def _lvl_table(items, side):
+    if not items:
+        return "<div class='muted'>No strikes with OI on this side of spot.</div>"
+    colr = CALL_C if side == "CE" else PUT_C
+    body = "".join(f"<tr><td><b style='color:{colr}'>{it['strike']:,}</b></td><td>{k(it['oi'])}</td>"
+                   f"<td>{_sk(it['doi']) if it['doi'] is not None else '-'}</td></tr>" for it in items)
+    return f"<table class='chk'><tr><th>Strike</th><th>OI</th><th>ΔOI</th></tr>{body}</table>"
+
+
+def _tone(label):
+    return {"Bullish": "up", "Bearish": "down"}.get(label, "")
+
+
+def oi_analysis_section(s, rows, n_side):
+    """Open Interest Analysis: below the chain, above the IV graph. Same live chain rows, every refresh."""
+    df = OIA.chain_frame(rows)
+    res = OIA.analyze_oi(df, s.get("spot"))
+    try:
+        age = (datetime.now() - datetime.fromisoformat(s["updated_at"])).total_seconds()
+    except Exception:
+        age = None
+    stale = (col.status not in ("live", "simulating")) or (age is not None and age > 60)
+    sec("Open Interest Analysis", f"as of {s['time_ist'][11:19]} IST · {s['time_ist'][:10]} · strikes ATM ±{n_side}"
+                                  f" · updates on every refresh")
+    if stale:
+        st.caption(f"⚠️ Data is not live ({col.status or 'stopped'}"
+                   f"{f', {age / 60:.0f} min old' if age and age >= 60 else ''}): showing the last available chain, "
+                   f"as of {s['time_ist']} IST.")
+    if not res["ok"]:
+        st.info(res["note"] or "No open interest data yet.")
+        return
+    if res.get("note"):
+        st.caption(res["note"])
+    colour = GREEN if res["pcr_label"] == "Bullish" else RED if res["pcr_label"] == "Bearish" else AMBER
+    st.markdown(f"<div class='banner' style='border-left:6px solid {colour};padding:7px 14px'>"
+                f"<b>View:</b> {res['summary']}</div>", unsafe_allow_html=True)
+
+    a, b, c_ = st.columns([1, 1, 1.25], gap="small")
+    a.markdown(f"<div class='card' style='padding:10px 14px'><div class='lbl'>Key resistance · top Call OI ≥ spot"
+               f"</div>{_lvl_table(res['resistance'], 'CE')}</div>", unsafe_allow_html=True)
+    b.markdown(f"<div class='card' style='padding:10px 14px'><div class='lbl'>Key support · top Put OI ≤ spot"
+               f"</div>{_lvl_table(res['support'], 'PE')}</div>", unsafe_allow_html=True)
+    sup, rst, rng = res["imm_support"], res["imm_resistance"], res["range_pts"]
+    pcr_v = num(res["pcr"]) if res["pcr"] is not None else "n/a"
+    pcrc_v = num(res["pcr_chg"]) if res["pcr_chg"] is not None else "n/a"
+    stats = [("Immediate support", f"<span style='color:{PUT_C}'>{sup:,}</span>" if sup else "-"),
+             ("Immediate resistance", f"<span style='color:{CALL_C}'>{rst:,}</span>" if rst else "-"),
+             ("Expected range", f"{sup:,} – {rst:,} ({rng:,} pts)" if rng is not None else "-"),
+             ("PCR (OI)", f"{pcr_v} <span class='{_tone(res['pcr_label'])}'>{res['pcr_label']}</span>"),
+             ("PCR (ΔOI)", f"{pcrc_v} <span class='{_tone(res['pcr_chg_label'])}'>{res['pcr_chg_label']}</span>"),
+             ("Max pain", num(res["max_pain"], "{:,.0f}") if res["max_pain"] else "-")]
+    c_.markdown("<div class='card' style='padding:10px 14px'><table class='chk'>" + "".join(
+        f"<tr><td class='muted'>{l_}</td><td style='text-align:right'><b>{v_}</b></td></tr>" for l_, v_ in stats)
+        + "</table><div class='muted' style='font-size:11.5px;margin-top:4px'>PCR &gt;1.2 bullish · 0.8–1.2 neutral"
+          " · &lt;0.8 bearish (on the strikes shown)</div></div>", unsafe_allow_html=True)
+
+    d, e = st.columns([2, 3], gap="medium")
+    labels = ("Long Build-up", "Short Build-up", "Short Covering", "Long Unwinding")
+    html = "<div class='card' style='padding:10px 14px'><div class='lbl'>OI build-up · option price vs OI change</div>"
+    for side, name, colr in (("CE", "Calls", CALL_C), ("PE", "Puts", PUT_C)):
+        html += f"<div style='margin-top:8px;font-weight:700;color:{colr}'>{name}</div>"
+        any_ = False
+        for lab in labels:
+            ks = [x["strike"] for x in res["buildup"] if x[side] == lab]
+            if ks:
+                any_ = True
+                html += (f"<div style='font-size:12.5px;margin-top:2px'><span class='muted'>{lab}:</span> "
+                         + ", ".join(f"{x:,}" for x in ks) + "</div>")
+        if not any_:
+            html += "<div class='muted'>No price change data (needs the previous close).</div>"
+        heavy = res["heavy_writing"][side]
+        if heavy:
+            doi = {x["strike"]: x[f"{side}_doi"] for x in res["buildup"]}
+            html += ("<div style='margin-top:3px'>" + "".join(
+                f"<span class='chip' style='border-color:#f59e0b;color:#fbbf24'>🔥 {x:,} {_sk(doi.get(x))}</span>"
+                for x in heavy) + "</div>")
+    html += ("<div class='muted' style='font-size:11.5px;margin-top:6px'>🔥 = heavy fresh writing (largest rise in OI)."
+             " Price ↑ OI ↑ long build-up · price ↓ OI ↑ short build-up · price ↑ OI ↓ short covering · "
+             "price ↓ OI ↓ long unwinding.</div></div>")
+    d.markdown(html, unsafe_allow_html=True)
+    with e:
+        show(OIA.oi_butterfly(df, res, height=250), "oi_butterfly")
 
 
 def chain_view(s):
@@ -509,53 +735,22 @@ def chain_view(s):
     ])
     rows = [r for r in s["chain"] if abs(r["strike"] - atm) <= n_strikes * 50]
     walls = {w[0] for w in c["call_walls"][:3]} | {w[0] for w in c["put_walls"][:3]}
-    recs = []
-    for r in rows:
-        ce, pe = r.get("CE", {}), r.get("PE", {})
-        recs.append({"CE OI": ce.get("oi"), "CE ΔOI": ce.get("doi"), "CE IV": ce.get("iv"), "CE Δ": ce.get("delta"),
-                     "CE Θ": ce.get("theta"), "CE LTP": ce.get("ltp"), "Strike": r["strike"],
-                     "PE LTP": pe.get("ltp"), "PE Θ": pe.get("theta"), "PE Δ": pe.get("delta"), "PE IV": pe.get("iv"),
-                     "PE ΔOI": pe.get("doi"), "PE OI": pe.get("oi")})
-    df = pd.DataFrame(recs)
-    ce_max = max(df["CE OI"].max() or 1, 1)
-    pe_max = max(df["PE OI"].max() or 1, 1)
     spot = s["spot"]
+    heavy = OIA.analyze_oi(OIA.chain_frame(rows), spot)["heavy_writing"]
+    sec("Option chain", f"ATM {atm:,} in yellow · calls green, puts red · bold = biggest OI walls · "
+                        f"shaded = in the money · OI cell colour = size · amber ΔOI = heavy fresh writing")
+    if not rows:
+        st.info("No option chain rows yet.")
+        return
+    st.markdown(chain_table_html(rows, atm, spot, walls, heavy), unsafe_allow_html=True)
 
-    def colour(row):
-        out = []
-        for name in row.index:
-            css = ""
-            if name.startswith("CE") and row["Strike"] < spot:
-                css = "background-color:#052e16;"
-            elif name.startswith("PE") and row["Strike"] > spot:
-                css = "background-color:#2a0a0a;"
-            if name == "CE OI" and row[name] == row[name]:
-                css = f"background-color:rgba(220,38,38,{0.08 + 0.42 * row[name] / ce_max:.2f});"
-            if name == "PE OI" and row[name] == row[name]:
-                css = f"background-color:rgba(22,163,74,{0.08 + 0.42 * row[name] / pe_max:.2f});"
-            if name == "Strike":
-                css = "background-color:#161616;font-weight:700;"
-            if row["Strike"] == atm:
-                css += "background-color:#422006;font-weight:700;"
-            elif row["Strike"] in walls:
-                css += "font-weight:700;"
-            out.append(css)
-        return out
-
-    fmt = {"CE LTP": "{:.2f}", "PE LTP": "{:.2f}", "CE IV": "{:.1f}", "PE IV": "{:.1f}", "CE Δ": "{:.2f}",
-           "PE Δ": "{:.2f}", "CE Θ": "{:.1f}", "PE Θ": "{:.1f}", "Strike": "{:,.0f}",
-           "CE OI": k, "PE OI": k, "CE ΔOI": lambda v: ("+" if (v or 0) > 0 else "") + k(v),
-           "PE ΔOI": lambda v: ("+" if (v or 0) > 0 else "") + k(v)}
-    sty = df.style.apply(colour, axis=1).format(fmt, na_rep="-")
-    sec("Option chain", f"ATM {atm:,} in yellow · bold = biggest OI walls · shaded = in the money · "
-                        f"OI cell colour = size")
-    table(sty, height=min(35 * len(df) + 38, 760))
+    oi_analysis_section(s, rows, n_strikes)
 
     strikes = [r["strike"] for r in rows]
     g1, g2 = st.columns([3, 2])
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12,
                         subplot_titles=("Open interest", "Change in OI today"))
-    for side, colr, name in (("CE", "#f87171", "Calls"), ("PE", "#4ade80", "Puts")):
+    for side, colr, name in (("CE", CALL_C, "Calls"), ("PE", PUT_C, "Puts")):
         fig.add_trace(go.Bar(x=strikes, y=[(r.get(side) or {}).get("oi") or 0 for r in rows], name=name,
                              marker_color=colr), 1, 1)
         fig.add_trace(go.Bar(x=strikes, y=[(r.get(side) or {}).get("doi") or 0 for r in rows], name=name,
@@ -571,7 +766,7 @@ def chain_view(s):
         sec("Open interest by strike", "dashed line = spot")
         show(fig, "oi_chart")
     iv = go.Figure()
-    for side, colr in (("CE", RED), ("PE", GREEN)):
+    for side, colr in (("CE", CALL_C), ("PE", PUT_C)):
         iv.add_trace(go.Scatter(x=strikes, y=[(r.get(side) or {}).get("iv") for r in rows], mode="lines+markers",
                                 name=f"{side} IV", line=dict(color=colr, width=2), marker=dict(size=6)))
     iv.add_vline(x=spot, line_dash="dash", line_color=NAVY, line_width=1.4)
@@ -581,64 +776,6 @@ def chain_view(s):
         show(tidy(iv, 640, top=40), "iv_smile")
 
 
-def trades_view(s):
-    lim = s["limits"]
-    kpis([
-        kpi("Trades today", f"{lim['trades_today']} / {lim['max_trades'] if lim['max_trades'] is not None else 'no limit'}"),
-        kpi("Losses", f"{lim['losses']}", f"stop after {lim['stop_after_losses']}" if lim["stop_after_losses"] is not None
-            else "no loss limit (testing mode)",
-            "down" if lim["losses"] else ""),
-        kpi("No new entries after", lim["no_new_entries_after"], "IST"),
-        kpi("Square off", lim["square_off_at"], "IST"),
-        kpi("Lot size", f"{s.get('lot_size', '-')}"),
-    ])
-    c1, c2 = st.columns([3, 2])
-    with c1:
-        sec("Trades today")
-        if s["trades"]:
-            df = pd.DataFrame([{k_: t[k_] for k_ in ("opened", "symbol", "entry", "sl", "target", "status", "exit",
-                                                   "price_now", "pnl_per_lot")} for t in s["trades"]])
-            df.columns = ["Opened", "Option", "Entry", "SL", "Target", "Status", "Exit", "Now", "P&L / lot ₹"]
-
-            def pnl_col(v):
-                return f"color:{GREEN if (v or 0) >= 0 else RED};font-weight:700"
-            sty = df.style.format({"Entry": "{:.2f}", "SL": "{:.2f}", "Target": "{:.2f}", "Exit": "{:.2f}",
-                                   "Now": "{:.2f}", "P&L / lot ₹": "{:+,.0f}"}, na_rep="-")
-            try:
-                sty = sty.map(pnl_col, subset=["P&L / lot ₹"])
-            except AttributeError:
-                sty = sty.applymap(pnl_col, subset=["P&L / lot ₹"])
-            table(sty)
-        else:
-            st.caption("No trades yet today.")
-        sec("Alerts")
-        if s["alerts"]:
-            html = "".join(f"<div style='padding:6px 0;border-bottom:1px solid #222;font-size:13.5px'>"
-                           f"<span class='muted'>{a['time']}</span>&nbsp;&nbsp;{a['text']}</div>"
-                           for a in s["alerts"][::-1][:15])
-            st.markdown(f"<div class='card'>{html}</div>", unsafe_allow_html=True)
-        else:
-            st.caption("No alerts yet today.")
-    with c2:
-        sec("Claude's latest view")
-        v = s.get("claude")
-        if not v:
-            st.markdown("<div class='card muted'>Claude is off, or hasn't been asked yet. Tick <b>Claude reviews "
-                        f"setups</b> and Restart; it reviews every {col.cfg.analyst.review_every_min} min while flat "
-                        "and on every rule signal.</div>", unsafe_allow_html=True)
-        else:
-            verdict = "accepted" if v.get("accepted") else "not taken: " + str(v.get("verdict"))
-            st.markdown(
-                f"<div class='card'><div class='lbl'>{v.get('time')} · {v.get('why_asked')}</div>"
-                f"<div style='font-size:22px;font-weight:800;margin:4px 0'>{v.get('action')} "
-                f"{v.get('strike') or ''} {v.get('side') or ''}</div>"
-                f"<div class='muted'>confidence {v.get('confidence')} · {verdict}</div>"
-                f"<div style='margin-top:8px;font-size:14px'>{v.get('reasoning', '')}</div>"
-                + (f"<div class='muted' style='margin-top:6px'><b>Trigger:</b> {v['trigger']}</div>" if v.get("trigger") else "")
-                + (f"<div class='muted'><b>Risks:</b> {v['risks']}</div>" if v.get("risks") else "")
-                + "</div>", unsafe_allow_html=True)
-
-
 def overview_view(s):
     a, b = st.columns([5, 6], gap="medium")
     with a:
@@ -646,37 +783,50 @@ def overview_view(s):
     with b:
         checklist_card(s)
     candidates(s)
-    sec("Price with key levels", f"Nifty futures · {tf}-min candles · volume profile on the right")
-    livechart.render(chart_h, refresh_s, False, tf, n_candles)
+    sec("Live chart", "Nifty futures · VWAP · opening range · ▲▼ entries · ● exits (green win, red loss)")
+    candle_chart.render_overview(s, col.status, col.data_dir, chart_h, refresh_s)
 
 
-VIEWS = ["Overview", "Order flow & footprint", "Volume Footprint", "Market Profile", "Option chain", "Trades & Claude", "Trade Triggers",
+VIEWS = ["Overview", "Order flow & footprint", "Volume Footprint", "Market Profile", "Option chain", "Trades & Claude – Live",
+         "Trades & Claude – History", "Trade Triggers",
          "Trade Triggers History"]
 
 # ============================================================================= layout
-t1, t2 = st.columns([2.2, 3])
-with t1:
-    st.markdown("<div style='font-size:26px;font-weight:800;color:#f3f4f6;margin-top:2px'>Nifty Options Live Desk</div>",
-                unsafe_allow_html=True)
-with t2:
-    if hasattr(st, "segmented_control"):
-        view = st.segmented_control("View", VIEWS, default="Overview", key="view", label_visibility="collapsed")
-    else:
-        view = st.radio("View", VIEWS, horizontal=True, key="view", label_visibility="collapsed")
+st.markdown("<div style='font-size:26px;font-weight:800;color:#f3f4f6;margin-top:2px'>Nifty Options Live Desk</div>",
+            unsafe_allow_html=True)
+# The view switcher gets its own full-width row: with 9 tabs it no longer fits beside the title,
+# and in a narrow column the last tabs (Trade Triggers, Trade Triggers History) were pushed out of sight.
+if hasattr(st, "segmented_control"):
+    view = st.segmented_control("View", VIEWS, default="Overview", key="view", label_visibility="collapsed")
+else:
+    view = st.radio("View", VIEWS, horizontal=True, key="view", label_visibility="collapsed")
 view = view or "Overview"
 
 
 def page():
     s = col.state
     status_strip(s)
+    try:                                       # kill switch 2 (trade_block.py): a banner on every tab while active
+        import feeds as _F
+        triggers_view.block_banner((s or {}).get("session_date") or str(_F.today_ist()), col.data_dir)
+    except Exception:
+        pass
     sim_running = col.running() and col.source == "sim"
     if view in ("Trade Triggers", "Trade Triggers History"):
         history_view.inject_css()               # shared heading / table styles of the two trigger tabs
     if view == "Volume Footprint":             # one self-updating component; page reruns never touch it
         footprint_view.render()
         return
-    if view == "Trade Triggers History":       # works without a running collector: reads the LIVE archives
-        history_view.render(col.data_dir, sim_running=sim_running)
+    if view == "Trade Triggers History":       # works without a running collector: real-market trades only
+        trigger_history_view.render(col.data_dir)
+        return
+    if view == "Trades & Claude – Live":       # Engine A, today's session: KPIs, open / closed trades, live board
+        if s:
+            triggers_view.toasts(s)
+        trades_live_view.render(s, status=col.status, running=col.running())
+        return
+    if view == "Trades & Claude – History":    # real-market trades only; no alerts, toasts or Claude status
+        trades_history_view.render(col.data_dir)
         return
     if not s:
         if col.running():
@@ -684,21 +834,28 @@ def page():
         else:
             st.info("Press **▶ Start** in the sidebar. Choose **Upstox (live)** on trading days (log in first), or "
                     "**Simulator (practice)** any time to see how the page works.")
+        if view == "Overview":                 # the last saved session's chart until the desk has data
+            candle_chart.render_overview(None, col.status, col.data_dir, chart_h, refresh_s)
+        elif view == "Order flow & footprint":
+            order_flow_view(None)
         return
     if st.session_state.get("_fast"):          # first data has arrived: switch to the chosen refresh interval
         st.session_state["_fast"] = False
         st.rerun()
     triggers_view.toasts(s)
     if view == "Trade Triggers":
-        triggers_view.render(s, table, lambda: livechart.render(chart_h, refresh_s, False, 5, 0, kind="triggers"),
-                             min_score=trig_min_score, trigger_cfg=col.trigger_cfg, data_dir=col.data_dir)
+        triggers_view.render(s, table, None, min_score=trig_min_score, trigger_cfg=col.trigger_cfg,
+                             data_dir=col.data_dir, status=col.status, chart_h=chart_h, every=refresh_s)
+        return
+    if view == "Order flow & footprint":       # no signal cards / banner on this tab: charts only
+        order_flow_view(s)
         return
     main_kpis(s)
     if view != "Overview":
         suggestion_banner(s)
     {"Overview": overview_view, "Order flow & footprint": order_flow_view,
      "Market Profile": lambda s_: profile_view.render(s_, kpis, kpi, show, table, chart_h),
-     "Option chain": chain_view, "Trades & Claude": trades_view}[view](s)
+     "Option chain": chain_view}[view](s)
 
 
 waiting = col.running() and col.state is None

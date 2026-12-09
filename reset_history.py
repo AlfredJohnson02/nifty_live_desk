@@ -6,6 +6,8 @@
 What is removed (after zipping it into backups/history_backup_<YYYY-MM-DD_HHMM>.zip):
   data/trade_triggers.jsonl, data/trade_triggers_SIM.jsonl   trigger signals, paper trades, Taken/Skipped notes
   data/history/, data/history_SIM/                            per-day archives (History tab)
+  data/strategy_journal.jsonl, data/strategy_journal_SIM.jsonl   Engine A (Trades & Claude) trade journal
+  data/strategy_history/, data/strategy_history_SIM/          Engine A per-day archives
   data/daily_results.csv, data/daily_results_SIM.csv          one row per day
   data/session/, data/session_SIM/                            saved minute data
   data/footprint_*.csv                                        old order-flow files (live and SIM)
@@ -40,6 +42,8 @@ PROTECTED_DIRS = (".streamlit", "backups", os.path.join("data", "profile_history
 TARGETS = [
     "data/trade_triggers.jsonl", "data/trade_triggers_SIM.jsonl",
     "data/history/", "data/history_SIM/",
+    "data/strategy_journal.jsonl", "data/strategy_journal_SIM.jsonl",
+    "data/strategy_history/", "data/strategy_history_SIM/",
     "data/daily_results.csv", "data/daily_results_SIM.csv",
     "data/session/", "data/session_SIM/",
     "data/footprint_*.csv",

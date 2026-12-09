@@ -123,8 +123,9 @@ def test_forming_bar_and_trades():
 
 
 def test_payload_status_and_cache():
-    assert json.loads(FC.payload(None, {}, running=False)) == {"status": "stopped"}
-    assert json.loads(FC.payload(None, {}, running=True)) == {"status": "waiting"}
+    stopped, waiting = json.loads(FC.payload(None, {}, running=False)), json.loads(FC.payload(None, {}, running=True))
+    assert stopped["status"] == "stopped" and "debug" in stopped      # + the panel's debug line
+    assert waiting["status"] == "waiting" and "debug" in waiting
     s = state(_day_bars(20))
     a = FC.payload(s, {"tf": "5"})
     assert FC.payload(s, {"tf": "5"}) is a, "same poll: served from the cache"

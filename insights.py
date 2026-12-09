@@ -32,7 +32,9 @@ def chain_table(chain: A.Chain, step=50, each_side=10):
             row[s] = {"ltp": _r(l.ltp), "bid": _r(l.bid), "ask": _r(l.ask), "oi": l.oi, "doi": l.doi,
                       "volume": l.volume, "iv": iv_pct(l.iv), "delta": _r(l.delta, 3), "gamma": _r(l.gamma, 5),
                       "theta": _r(l.theta), "vega": _r(l.vega), "spread_pct": _r(l.spread_pct),
-                      "buy_qty": l.buy_qty, "sell_qty": l.sell_qty}
+                      "buy_qty": l.buy_qty, "sell_qty": l.sell_qty,
+                      "prev_close": _r(getattr(l, "prev_close", None)),
+                      "chg": _r(l.ltp - l.prev_close) if l.ltp is not None and getattr(l, "prev_close", None) else None}
         rows.append(row)
     return rows
 

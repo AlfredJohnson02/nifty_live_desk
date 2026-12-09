@@ -119,6 +119,7 @@ class Collector:
         self.cfg = Config()
         self.data_dir = P.DATA_DIR             # absolute (paths.py): same files whatever the working directory
         self.state = None
+        self.instrument = None                 # the futures contract the order flow is built from (debug line)
         self.status = "stopped"
         self.status_detail = ""            # e.g. "resumed from 09:15" / "Last session: 2026-12-02 (closed)"
         self.notice = None                 # a clear message for the header (offline, login missing...)
@@ -140,6 +141,10 @@ class Collector:
         self.profile_cfg = MP.ProfileSettings()  # Market Profile settings, shared with the sidebar
         self.profile = None
         self._prof_err = None
+        self.engine_lock = threading.RLock()   # the trigger engine: the event loop and the command loop never overlap
+        self.created = time.time()             # app.py: a ⟳ Restart after a code update builds a new Collector
+
+    CODE_VERSION = 4                           # bump with changes the running desk must pick up (app.py checks it)
 
     # ---- control
     # Every Start begins a new "run" with its own stop flag. Stop (or a restart with another source) takes effect
@@ -155,7 +160,7 @@ class Collector:
         self._stop = threading.Event()
         self.error, self.polls, self.state, self.log = None, 0, None, []
         self.notice, self.resume_note, self.resume_info, self.status_detail = None, "", None, ""
-        self.source = source
+        self.source, self.instrument = source, None
         self.status = "starting"
         target = self._run_upstox if source == "upstox" else self._run_sim
         gen = self._gen
@@ -171,6 +176,108 @@ class Collector:
                                         kwargs={"claude": claude, "speed": speed, "seed": seed, "start_at": start_at,
                                                 "gen": gen, "stop": self._stop})
         self._thread.start()
+        threading.Thread(target=self._command_loop, args=(gen, self._stop), daemon=True,  # every start path
+                         name="desk-commands").start()
+
+    # ---- page -> desk commands (desk_commands.py): manual exits; heartbeat for "Desk: connected"
+    def _beat_info(self):
+        import trade_block
+        b = self.bridge
+        e = b.engine if b is not None else None
+        now = feeds.now_ist().replace(tzinfo=None)
+        gate = getattr(e, "entry_gate", None) if e is not None else None
+        return {"status": self.status, "source": self.source, "session": getattr(e, "session_key", None),
+                "replay": bool(getattr(b, "replay", False)), "code": self.CODE_VERSION,
+                "data_dir": os.path.abspath(self.data_dir),
+                "open": [g.id for g in (e.open_trades if e is not None else [])],
+                "block_check": gate is not None, "blocked_now": bool(gate(now)) if gate else False,
+                "day": str(getattr(e, "day", "") or "")}
+
+    def _command_loop(self, gen, stop):
+        import desk_commands as DC
+        errs = None
+        while not stop.is_set() and self._mine(gen):
+            try:
+                DC.beat(self._beat_info(), self.data_dir)
+                self._handle_commands(DC)
+                errs = None
+            except Exception as e:                       # logged once per distinct error; the loop carries on
+                if str(e) != errs:
+                    errs = str(e)
+                    self.note(f"Desk command loop error: {e}")
+                    self.note(traceback.format_exc(limit=4))
+            stop.wait(0.5)
+        try:
+            DC.beat_end(self.data_dir)
+        except Exception:
+            pass
+
+    MAX_CMD_AGE_S = 120                        # an exit not applied within 2 min is dropped (never applied late)
+
+    def _handle_commands(self, DC):
+        """Page commands for the LIVE desk: "exit" (a trade of this engine, never during a catch-up replay; at the
+        live bid at execution) and "block" / "unblock" (answers whether the engines check trade_block.json)."""
+        import paper_exit as PX
+        b = self.bridge
+        now = feeds.now_ist().replace(tzinfo=None)
+        me = f"desk pid {os.getpid()}"
+        for c in DC.pending("block", self.data_dir) + DC.pending("unblock", self.data_dir):
+            if DC.claim(c["id"], me, self.data_dir):
+                info = self._beat_info()
+                ok = info["block_check"]
+                DC.finish(c["id"], "done" if ok else "failed",
+                          {"block_check": ok, "blocked_now": info["blocked_now"],
+                           "msg": None if ok else "this desk's engines have no block check (not the live desk)"},
+                          self.data_dir)
+                self.note(f"{c['kind'].title()} new trades: engines {'see it' if ok else 'have no block check'}"
+                          f" (blocked now: {info['blocked_now']})")
+        if b is None or b.replay or b.last_snap is None or b.engine.session_key != "LIVE":
+            return
+        e = b.engine
+        known = {g.id for g in e.signals}
+        changed = False
+        for c in DC.pending("exit", self.data_dir):
+            if c["trade_id"] not in known:               # another desk's trade
+                continue
+            if not DC.claim(c["id"], me, self.data_dir):
+                continue
+            try:
+                age = (now - datetime.fromisoformat(c["created"])).total_seconds()
+            except (TypeError, ValueError):
+                age = 0
+            if age > self.MAX_CMD_AGE_S:
+                res = {"ok": False, "status": "expired", "id": c["trade_id"],
+                       "msg": f"sent {age:.0f}s ago: not applied late, the trade stays open"}
+            else:
+                try:
+                    with self.engine_lock:
+                        res = PX.handle_exit(e, b.last_snap, c, now=now)
+                        changed = changed or bool(res and res.get("ok"))
+                except Exception as ex:
+                    res = {"ok": False, "status": "error", "msg": f"exit failed: {ex}", "id": c["trade_id"]}
+                    self.note(f"Manual exit error: {ex}")
+                    self.note(traceback.format_exc(limit=4))
+            res = res or {"ok": False, "status": "error", "msg": "trade not found", "id": c["trade_id"]}
+            DC.finish(c["id"], "done" if res.get("ok") else "skipped" if res.get("status") == "already closed"
+                      else "failed", res, self.data_dir)
+            self.note(f"Manual exit {c['trade_id']}: {res.get('status')}"
+                      + (f" @ {res.get('exit_price')} net {res.get('net')}" if res.get("ok") else ""))
+        if changed:
+            self._republish()
+
+    def _republish(self):
+        """Publish the trigger state again right away (the closed trade leaves the open-trade cards)."""
+        b = self.bridge
+        if self.state is None or b is None or b.last_snap is None:
+            return
+        with self.engine_lock:
+            st = dict(self.state)
+            st["triggers"] = b.pack(b.last_snap)
+        self.state = st
+        try:
+            STATE.publish(st, os.path.join(self.data_dir, "live_state.json"))
+        except OSError:
+            pass
 
     def stop(self):
         self._stop.set()
@@ -220,8 +327,12 @@ class Collector:
             from claude_analyst import ClaudeAnalyst
             analyst = ClaudeAnalyst(self.cfg.analyst.backend, self.cfg.analyst.model or None)
         self.alerter = Alerter(self.cfg.alerts, self.cfg.strategy.lot_size, quiet=True)
-        return S.LiveStrategy(self.cfg.strategy, self.alerter, analyst=analyst,
-                              review_every_min=self.cfg.analyst.review_every_min, flow_log=live)
+        strat = S.LiveStrategy(self.cfg.strategy, self.alerter, analyst=analyst,
+                               review_every_min=self.cfg.analyst.review_every_min, flow_log=live)
+        if live is True:                         # the live desk (not the Simulator): "Block further trades today"
+            import trade_block
+            strat.entry_gate = trade_block.gate(self.data_dir)
+        return strat
 
     def _new_bridge(self, journal, session_key="LIVE"):
         if journal is None:                      # display only (a day before the history start date)
@@ -236,8 +347,30 @@ class Collector:
             if built:
                 self.note(f"History: archived {', '.join(built)}")
         threading.Thread(target=archive, daemon=True).start()
-        return TriggerBridge(self.trigger_cfg, journal_path=journal, strike_step=self.cfg.strategy.strike_step,
-                             note=self.note, session_key=session_key, alert_cfg=self.cfg.alerts)
+        bridge = TriggerBridge(self.trigger_cfg, journal_path=journal, strike_step=self.cfg.strategy.strike_step,
+                               note=self.note, session_key=session_key, alert_cfg=self.cfg.alerts)
+        if session_key == "LIVE":                # the live desk only: "Block further trades today"
+            import trade_block
+            bridge.engine.entry_gate = trade_block.gate(self.data_dir)
+        return bridge
+
+    def _attach_journal(self, strat, day, sim=False, session="LIVE", display_only=False):
+        """Engine A journal (strategy_journal.py): every ENTRY / SL_MOVED / EXIT / SKIPPED / CLAUDE_VIEW of this run,
+        LIVE or REPLAY. Display-only days (before the history start date) write nothing. Also archives, in the
+        background, any finished day of Engine A's history that has no archive yet (strategy_history.py)."""
+        import strategy_journal as SJ
+        src = "SIM" if sim else "LIVE"
+        path = None if display_only else SJ.journal_path(self.data_dir, src)
+        j = SJ.StrategyJournal(path, session, day, data_dir=self.data_dir, note=self.note)
+        strat.on_trade, strat.journal = j.record, j
+        if path is not None:
+            def archive():
+                import strategy_history as SH
+                built = SH.ensure_archives(self.data_dir, src)
+                if built:
+                    self.note(f"Engine A history: archived {', '.join(built)}")
+            threading.Thread(target=archive, daemon=True).start()
+        return j
 
     def _new_profile(self, strat=None):
         mp = MP.MarketProfile(self.profile_cfg, note=self.note)
@@ -261,6 +394,12 @@ class Collector:
     def _publish(self, strat, ev, source, gen, bridge=None, profile=None, update_bridge=True):
         if not self._mine(gen):
             return
+        j = getattr(strat, "journal", None)
+        if j is not None:                        # Engine A: archive the day once the square-off has passed
+            try:
+                j.after_square_off(ev["ts"], self.cfg.strategy.square_off_at)
+            except Exception:
+                pass
         st = STATE.build(strat, ev, self.cfg.strategy, source, self.alerter)
         p_levels = p_day = None
         if profile is not None:
@@ -270,8 +409,9 @@ class Collector:
                 self._profile_err(e)
         if bridge is not None:
             try:
-                st["triggers"] = (bridge.update(strat, ev, profile_levels=p_levels, day_type=p_day) if update_bridge
-                                  else bridge.pack(bridge.last_snap))
+                with self.engine_lock:
+                    st["triggers"] = (bridge.update(strat, ev, profile_levels=p_levels, day_type=p_day)
+                                      if update_bridge else bridge.pack(bridge.last_snap))
                 self._trig_err = None
             except Exception as e:             # the trigger engine must never stop the desk
                 if str(e) != self._trig_err:
@@ -292,6 +432,9 @@ class Collector:
             st["profile"]["resume"] = self.resume_info
         if not self._mine(gen):
             return
+        # who is publishing: lets a chart server in ANOTHER app process (port 8502) serve this desk (livechart.py)
+        st["desk"] = {"pid": os.getpid(), "status": self.status, "source": self.source, "polls": self.polls,
+                      "instrument": self.instrument}
         self.state = st
         try:
             STATE.publish(st, os.path.join(self.data_dir, "live_state.json"))   # also for other tools / analysis
@@ -404,10 +547,12 @@ class Collector:
                       f"Connected. Option expiry {feed.expiry}, futures {feed.fut_key} (expiry unknown)")
             for msg in getattr(feed, "fut_notes", []):
                 self.note(msg)
+            self.instrument = f"{getattr(feed, 'fut_symbol', '') or 'Nifty futures'} ({feed.fut_key})"
             now = feeds.now_ist()
             day, live = self._session_day(token, now)
             strat = self._new_strategy(claude, live=True)
             sroot, fpath, journal = self._day_files(day)
+            self._attach_journal(strat, day, False, "LIVE", display_only=journal is None)
             store = SS.SessionStore(sroot, day, footprint_path=fpath, note=self.note)
             if strat.flow:
                 strat.flow.log_path = store.footprint_path
@@ -519,6 +664,7 @@ class Collector:
         strat = self._new_strategy(False, live=True)
         pre = self._pre_start(day)
         _, fpath, journal = self._day_files(day)
+        self._attach_journal(strat, day, False, "LIVE", display_only=journal is None)
         store = SS.SessionStore(root, day, footprint_path=fpath, note=self.note)   # reads the saved minutes
         if pre:
             store._put = lambda *a, **k: None    # display only: nothing written back
@@ -555,10 +701,12 @@ class Collector:
             store = SS.SessionStore(os.path.join(self.data_dir, "session_SIM"), day, sub=f"seed_{seed}",
                                     note=self.note)
             strat = self._new_strategy(claude, live="footprint_SIM")
+            self._attach_journal(strat, day, True, f"SIM-{seed}", display_only=self._pre_start(day))
             if strat.flow:
                 strat.flow.log_path = store.footprint_path
             bridge = self._new_bridge(os.path.join(self.data_dir, "trade_triggers_SIM.jsonl"), f"SIM-{seed}")
             bridge.contract = {"name": "Simulator Nifty futures", "key": f"SIM-{seed}", "expiry": None}
+            self.instrument = f"Simulator Nifty futures (SIM-{seed})"
             profile = self._new_profile(strat)
             profile.load_simulated(feed.day, feed.prev_close, seed)
             it = iter(feed)

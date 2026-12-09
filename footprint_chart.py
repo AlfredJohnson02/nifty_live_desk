@@ -282,12 +282,27 @@ _cache: Dict[tuple, bytes] = {}
 _cache_state: list = [None]          # the state object the cache was built from (kept alive, so no id reuse)
 
 
-def payload(s, q, running=True, today=None) -> bytes:
-    """Body of /footprint.json. Cached per (state, tf, row, ratio, from, to): rebuilt only when a new poll arrives."""
+def debug_info(s, origin=None, status=None) -> dict:
+    """The panel's small debug line: who serves the data, source, futures instrument, ticks, last tick, candles."""
+    s = s or {}
+    d = s.get("desk") or {}
+    tr = s.get("triggers") or {}
+    contract = tr.get("contract") if isinstance(tr, dict) else None
+    bars = ((s.get("flow") or {}).get("bars")) or []
+    return {"origin": origin, "status": status or d.get("status"), "source": s.get("source"),
+            "instrument": d.get("instrument") or ((contract or {}).get("name") if isinstance(contract, dict) else None),
+            "ticks": d.get("polls"), "last_tick": str(s.get("time_ist") or "")[11:19] or None,
+            "candles": len(s.get("candles") or []), "flow_bars": len(bars),
+            "estimated": sum(1 for b in bars if b.get("est"))}
+
+
+def payload(s, q, running=True, today=None, origin=None, status=None) -> bytes:
+    """Body of /footprint.json: {"status": "stopped" | "waiting" | "ok", ..., "debug": {...}}.
+    Cached per (state, tf, row, ratio, from, to): rebuilt only when a new poll arrives."""
     if not running:
-        return b'{"status":"stopped"}'
+        return json.dumps({"status": "stopped", "debug": debug_info(s, origin, status or "stopped")}).encode("utf-8")
     if not s:
-        return b'{"status":"waiting"}'
+        return json.dumps({"status": "waiting", "debug": debug_info(None, origin, status)}).encode("utf-8")
     key = (q.get("tf", "5"), q.get("row", "5"), q.get("ratio", "3"), q.get("from") or "", q.get("to") or "")
     if _cache_state[0] is not s:
         _cache.clear()
@@ -297,8 +312,55 @@ def payload(s, q, running=True, today=None) -> bytes:
         d = build(s, int(key[0]), float(key[1]), float(key[2]), key[3] or None, key[4] or None, today=today)
         if not d["bars"]["t"]:
             d = {"status": "waiting", "day": d["day"], "closed": d["closed"]}
+        d["debug"] = debug_info(s, origin, status)
         body = json.dumps(d, separators=(",", ":")).encode("utf-8")
         if len(_cache) > 40:
             _cache.clear()
         _cache[key] = body
     return body
+
+
+# ------------------------------------------------------------------------------------------------ last session
+_saved: dict = {"key": None, "state": None}
+
+
+def saved_state(data_dir=None, day=None) -> Optional[dict]:
+    """Cached on the files' modification times (the same object while nothing changes, so payload caches too)."""
+    import os
+    import candle_chart as CC
+    import paths as P
+    data_dir = data_dir or P.DATA_DIR
+    day = day or CC.last_session_day(data_dir)
+    if not day:
+        return None
+    files = [os.path.join(data_dir, "session", day, "futures_1m.csv"), os.path.join(data_dir, f"footprint_{day}.csv"),
+             os.path.join(data_dir, "history", day, "signals.jsonl"), os.path.join(data_dir, "trade_triggers.jsonl")]
+    key = (data_dir, day) + tuple(os.path.getmtime(f) if os.path.exists(f) else 0 for f in files)
+    if _saved["key"] != key:
+        _saved.update(key=key, state=_load_saved(data_dir, day))
+    return _saved["state"]
+
+
+def _load_saved(data_dir, day) -> Optional[dict]:
+    """A state-like dict of the newest saved LIVE session (desk stopped / market closed), or None:
+    1-min futures candles (data/session/<day>/futures_1m.csv), footprint bars (data/footprint_<day>.csv) and that
+    day's Trade Triggers records (entries / exits). source says "closed", so market_closed() is True."""
+    import os
+    import history_store as HS
+    import strategy_history as SH
+    from orderflow import load_footprint_csv
+    candles = SH.day_candles(data_dir, "LIVE", day)
+    fp = load_footprint_csv(os.path.join(data_dir, f"footprint_{day}.csv"))
+    bars = [{"t": b.start, "o": b.o, "h": b.h, "l": b.l, "c": b.c, "buy": round(b.buy), "sell": round(b.sell),
+             "delta": round(b.buy - b.sell), "cvd": round(b.cvd_end), "est": bool(b.estimated), "d": day, "f": False,
+             "levels": {str(p): [round(v[0]), round(v[1])] for p, v in b.levels.items()}}
+            for b in sorted(fp.values(), key=lambda b: b.start)]
+    if not candles and not bars:
+        return None
+    try:
+        signals = HS.load_records(data_dir, "LIVE", day) or HS.final_states(
+            HS.read_events(HS.paths(data_dir, "LIVE")["journal"]).get(day, []))
+    except Exception:
+        signals = []
+    return {"time_ist": f"{day} 15:30:00", "session_date": day, "source": f"Upstox (last session {day}, closed)",
+            "candles": candles, "flow": {"bars": bars}, "triggers": {"signals": signals}}
