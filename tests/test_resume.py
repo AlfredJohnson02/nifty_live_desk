@@ -71,7 +71,7 @@ def test_candle_delta_estimate_and_flag():
     real._log(FlowBar("10:43", 1, 2, 0.5, 1.5, buy=10, sell=5, levels={0.0: [10, 5]}))
     rows = load_footprint_csv(path)
     assert rows["10:41"].estimated is True and rows["10:43"].estimated is False
-    assert open(path).readline().strip().endswith("estimated")
+    assert open(path).readline().strip().endswith("estimated,source")          # source: rest / ws / estimated
 
 
 def test_session_store_round_trip():

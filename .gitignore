@@ -11,6 +11,8 @@ __pycache__/
 
 # Private trading data and logs (generated at run time)
 data/
+# raw WebSocket ticks (ws_feed.py), large
+data/ticks/
 claude_log.jsonl
 *.jsonl
 

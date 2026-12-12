@@ -29,8 +29,6 @@ import reset_history as RH
 import livechart
 import profile_view
 import strategy_view
-import trades_history_view
-import trades_live_view
 import trigger_history_view
 import triggers_view
 import history_view
@@ -168,6 +166,14 @@ st.sidebar.markdown("## 📈 Live Desk")
 st.sidebar.caption("DATA")
 sources = ["Upstox (live)", "Simulator (practice)"]
 src = st.sidebar.radio("Data source", sources, index=1 if col.source == "sim" else 0, label_visibility="collapsed")
+FEEDS = {"WebSocket": "ws", "REST polling": "rest"}
+feed_mode = getattr(col, "feed_mode", "ws")
+if src.startswith("Upstox"):
+    feed_lbl = st.sidebar.radio("Data feed", list(FEEDS), index=0 if feed_mode != "rest" else 1, horizontal=True,
+                                help="WebSocket (Upstox Market Data Feed V3): every futures update feeds the order "
+                                     "flow; falls back to REST polling by itself if the stream goes stale. "
+                                     "REST polling: the option chain + futures quote every ~2 s.")
+    feed_mode = FEEDS[feed_lbl]
 use_claude = st.sidebar.checkbox("Claude reviews setups (Pro via Claude Code)", value=col.cfg.analyst.enabled)
 speed = 30.0
 sim_seed, sim_start = None, None
@@ -189,7 +195,7 @@ if src.startswith("Sim"):
 b1, b2 = st.sidebar.columns(2)
 running = col.running()
 ENGINE_MODULES = ("trade_block", "paper_exit", "desk_commands", "history_store", "paper_results", "triggers",
-                  "trigger_bridge", "strategy_journal", "state", "strategy", "collector")
+                  "trigger_bridge", "strategy_journal", "state", "orderflow", "strategy", "ws_feed", "collector")
 
 
 def fresh_collector(old):
@@ -220,7 +226,7 @@ def fresh_collector(old):
 if btn(b1, "⟳ Restart" if running else "▶ Start", type="primary"):
     col = fresh_collector(col)
     col.start("upstox" if src.startswith("Upstox") else "sim", claude=use_claude, speed=float(speed),
-              seed=sim_seed, start_at=sim_start)
+              seed=sim_seed, start_at=sim_start, feed_mode=feed_mode)
     time.sleep(0.3)
     st.rerun()
 if btn(b2, "■ Stop", disabled=not running):
@@ -229,6 +235,8 @@ if btn(b2, "■ Stop", disabled=not running):
 want = "upstox" if src.startswith("Upstox") else "sim"
 if running and col.source != want:
     st.sidebar.info(f"Press **⟳ Restart** to switch to {src}.")
+elif running and want == "upstox" and getattr(col, "feed_mode", "ws") != feed_mode:
+    st.sidebar.info("Press **⟳ Restart** to switch the data feed.")
 
 with st.sidebar.expander("🔑 Log in to Upstox (each morning)", expanded=not C.saved_token(col.cfg)):
     if not (col.cfg.upstox.api_key and col.cfg.upstox.api_secret):
@@ -380,6 +388,27 @@ STATUS_COLOUR = {"live": GREEN, "simulating": BLUE, "error": RED, "stopped": GRE
                  "simulation finished": GREY}
 
 
+def feed_badge():
+    """Live Upstox data feed: WebSocket / REST fallback / REST polling, updates per second, last update age, and a
+    red "Feed stale" badge when the stream stopped delivering (the desk then polls REST by itself)."""
+    fi = getattr(col, "feed_info", None)
+    if not fi or col.source != "upstox" or col.status != "live":
+        return ""
+    parts = [f"Feed: <b>{fi['type']}</b>"]
+    if fi.get("ups") is not None:
+        parts.append(f"{fi['ups']:.1f} updates/s")
+    if fi.get("age") is not None:
+        parts.append(f"last futures update {fi['age']:.1f}s ago")
+    if fi.get("reconnects"):
+        parts.append(f"{fi['reconnects']} reconnects")
+    out = "&nbsp;&nbsp;<span class='muted'>" + " · ".join(parts) + "</span>"
+    if fi.get("stale"):
+        out += f"&nbsp;&nbsp;<span class='pill' style='background:{RED}'>Feed stale</span>"
+    elif fi.get("reason") == "WebSocket connecting":
+        out += f"&nbsp;&nbsp;<span class='pill' style='background:{AMBER}'>WebSocket connecting</span>"
+    return out
+
+
 def status_strip(s):
     status = col.status or "stopped"
     colour = STATUS_COLOUR.get(status, AMBER)
@@ -390,7 +419,7 @@ def status_strip(s):
                 f"page refresh every {refresh_label}") if s else "no data yet"
         label = col.status_label() if hasattr(col, "status_label") else status.upper()
         st.markdown(f"<span class='pill' style='background:{colour}'>{label}</span>"
-                    f"&nbsp;&nbsp;<span class='muted'>{meta}</span>", unsafe_allow_html=True)
+                    f"&nbsp;&nbsp;<span class='muted'>{meta}</span>{feed_badge()}", unsafe_allow_html=True)
         if getattr(col, "resume_note", ""):
             st.markdown(f"<div class='muted' style='font-size:12.5px;margin-top:2px'>{col.resume_note}</div>",
                         unsafe_allow_html=True)
@@ -787,14 +816,13 @@ def overview_view(s):
     candle_chart.render_overview(s, col.status, col.data_dir, chart_h, refresh_s)
 
 
-VIEWS = ["Overview", "Order flow & footprint", "Volume Footprint", "Market Profile", "Option chain", "Trades & Claude – Live",
-         "Trades & Claude – History", "Trade Triggers",
+VIEWS = ["Overview", "Order flow & footprint", "Volume Footprint", "Market Profile", "Option chain", "Trade Triggers",
          "Trade Triggers History"]
 
 # ============================================================================= layout
 st.markdown("<div style='font-size:26px;font-weight:800;color:#f3f4f6;margin-top:2px'>Nifty Options Live Desk</div>",
             unsafe_allow_html=True)
-# The view switcher gets its own full-width row: with 9 tabs it no longer fits beside the title,
+# The view switcher gets its own full-width row: with 7 tabs it no longer fits beside the title,
 # and in a narrow column the last tabs (Trade Triggers, Trade Triggers History) were pushed out of sight.
 if hasattr(st, "segmented_control"):
     view = st.segmented_control("View", VIEWS, default="Overview", key="view", label_visibility="collapsed")
@@ -819,14 +847,6 @@ def page():
         return
     if view == "Trade Triggers History":       # works without a running collector: real-market trades only
         trigger_history_view.render(col.data_dir)
-        return
-    if view == "Trades & Claude – Live":       # Engine A, today's session: KPIs, open / closed trades, live board
-        if s:
-            triggers_view.toasts(s)
-        trades_live_view.render(s, status=col.status, running=col.running())
-        return
-    if view == "Trades & Claude – History":    # real-market trades only; no alerts, toasts or Claude status
-        trades_history_view.render(col.data_dir)
         return
     if not s:
         if col.running():

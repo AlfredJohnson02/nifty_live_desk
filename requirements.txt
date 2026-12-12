@@ -3,3 +3,10 @@ plotly>=5.20
 pandas>=2.0
 openpyxl>=3.1
 jinja2>=3.1.2
+# Upstox Market Data Feed V3 WebSocket (ws_feed.py)
+websockets>=13.0
+protobuf>=5.26
+upstox-python-sdk>=2.31        # official compiled MarketDataFeedV3.proto (upstox_client.feeder.proto)
+pyarrow>=15.0                  # tick recording to data/ticks/<date>/<instrument>.parquet
+# tests
+pytest>=8.0

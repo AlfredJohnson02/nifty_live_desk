@@ -273,6 +273,7 @@ class UpstoxFeed:
         and Upstox's own Greeks (delta, gamma, theta, vega, IV)
       - Nifty futures full quote: LTP, volume, VWAP (average_price), OI, total buy/sell quantity, 5-level depth
     NOT YET TESTED against a live account: written to Upstox API v2 docs (option/chain, market-quote/quotes).
+    Since the WebSocket upgrade this is the FALLBACK (and a sidebar choice): ws_feed.py streams the same data.
     """
     BASE = "https://api.upstox.com/v2"
     INDEX_KEY = "NSE_INDEX|Nifty 50"
@@ -355,15 +356,14 @@ class UpstoxFeed:
                      theta=g.get("theta"), vega=g.get("vega"), symbol=f"NIFTY {k} {kind}",
                      prev_close=md.get("close_price") or None)
 
-    def fetch(self):
-        """One poll: the option chain + Nifty futures quote, as an event (None if Upstox gave nothing)."""
-        now = now_ist()
-        rows = self._get("/option/chain", instrument_key=self.INDEX_KEY, expiry_date=self.expiry)
-        q = self._get("/market-quote/quotes", instrument_key=self.fut_key)
-        spot = rows[0]["underlying_spot_price"] if rows else None
-        fq = next(iter(q.values())) if q else {}
-        if not spot or not fq:
-            return None
+    def chain_rows(self):
+        """The raw /option/chain rows of the expiry (every strike). ws_feed.py calls this every 5 minutes for the
+        fields the WebSocket does not stream (previous-day OI, previous close, PCR)."""
+        return self._get("/option/chain", instrument_key=self.INDEX_KEY, expiry_date=self.expiry)
+
+    def chains_from_rows(self, rows, spot, overlay=None):
+        """(chain ATM +/- n strikes for the engines, wide chain for the option chain tab) from /option/chain rows.
+        overlay(strike, side, leg) -> leg lets the WebSocket replace a leg's live fields."""
         atm = round(spot / self.cfg.strike_step) * self.cfg.strike_step
         chain = A.Chain(spot=spot)
         wide = A.Chain(spot=spot)                  # option chain tab only: same legs, more strikes
@@ -374,6 +374,8 @@ class UpstoxFeed:
                 continue
             legs = {"CE": self._leg(r.get("call_options", {}), "CE", k),
                     "PE": self._leg(r.get("put_options", {}), "PE", k)}
+            if overlay is not None:
+                legs = {sd: overlay(k, sd, lg) for sd, lg in legs.items()}
             wide.strikes[k] = legs
             if abs(k - atm) > self.n * self.cfg.strike_step:
                 continue
@@ -382,6 +384,18 @@ class UpstoxFeed:
                 ik = (r.get(part) or {}).get("instrument_key")
                 if ik:
                     self.opt_keys[(k, side)] = ik
+        return chain, wide
+
+    def fetch(self):
+        """One poll: the option chain + Nifty futures quote, as an event (None if Upstox gave nothing)."""
+        now = now_ist()
+        rows = self._get("/option/chain", instrument_key=self.INDEX_KEY, expiry_date=self.expiry)
+        q = self._get("/market-quote/quotes", instrument_key=self.fut_key)
+        spot = rows[0]["underlying_spot_price"] if rows else None
+        fq = next(iter(q.values())) if q else {}
+        if not spot or not fq:
+            return None
+        chain, wide = self.chains_from_rows(rows, spot)
         vol = fq.get("volume") or 0
         dv = 0 if self.prev_vol is None else max(0, vol - self.prev_vol)
         self.prev_vol = vol

@@ -8,6 +8,11 @@ Every start or restart RESUMES THE WHOLE DAY FROM 09:15 (resume.py): restore wha
 (session_store.py), backfill the minutes it missed from Upstox, replay them through every engine (no alerts,
 toasts or Claude), then go live. While running, each closed minute is saved so the next restart can restore it.
 After hours / weekends: the most recent session is rebuilt and shown as closed. Offline: saved data only.
+
+Live Upstox data comes from the Market Data Feed V3 WebSocket by default (ws_feed.py): every ~2 s cycle reads the
+latest streamed state instead of calling REST, and every futures update feeds the order flow (OrderFlow.on_tick).
+If the stream goes stale (no futures update for 10 s) the loop falls back to REST polling and switches back once the
+stream delivers again. "REST polling" in the sidebar skips the WebSocket entirely.
 """
 import os
 import tempfile
@@ -143,8 +148,11 @@ class Collector:
         self._prof_err = None
         self.engine_lock = threading.RLock()   # the trigger engine: the event loop and the command loop never overlap
         self.created = time.time()             # app.py: a ⟳ Restart after a code update builds a new Collector
+        self.feed_mode = "ws"                  # Upstox data: "ws" (WebSocket, REST as fallback) or "rest" (polling)
+        self.feed_info = None                  # for the status strip: type, stale, updates/s, last update age
+        self._stream = None                    # ws_feed.UpstoxStream while it runs
 
-    CODE_VERSION = 4                           # bump with changes the running desk must pick up (app.py checks it)
+    CODE_VERSION = 5                           # bump with changes the running desk must pick up (app.py checks it)
 
     # ---- control
     # Every Start begins a new "run" with its own stop flag. Stop (or a restart with another source) takes effect
@@ -153,9 +161,13 @@ class Collector:
     def running(self):
         return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
 
-    def start(self, source="upstox", claude=False, speed=30.0, seed=None, start_at=None):
+    def start(self, source="upstox", claude=False, speed=30.0, seed=None, start_at=None, feed_mode=None):
         if self.running():
             self.stop()
+        self._stop_stream(self._stream)        # never two WebSocket connections (Upstox allows 2 per user)
+        if feed_mode in ("ws", "rest"):
+            self.feed_mode = feed_mode
+        self.feed_info = None
         self._gen += 1
         self._stop = threading.Event()
         self.error, self.polls, self.state, self.log = None, 0, None, []
@@ -283,7 +295,19 @@ class Collector:
         self._stop.set()
         self._gen += 1                      # anything the old thread still produces is ignored
         self.status = "stopped"
+        self._stop_stream(self._stream)
         P.remove_lock(self.data_dir)
+
+    def _stop_stream(self, s):
+        """Unsubscribe, close this WebSocket and write its buffered tick files (None: nothing to do)."""
+        if s is None:
+            return
+        if s is self._stream:
+            self._stream = None
+        try:
+            s.stop()
+        except Exception as e:
+            self.note(f"WebSocket stop: {e}")
 
     # ---- days before the history start date (reset_history.py): shown, never saved
     PRE_START_BANNER = "Before your history start date: not saved"
@@ -434,7 +458,7 @@ class Collector:
             return
         # who is publishing: lets a chart server in ANOTHER app process (port 8502) serve this desk (livechart.py)
         st["desk"] = {"pid": os.getpid(), "status": self.status, "source": self.source, "polls": self.polls,
-                      "instrument": self.instrument}
+                      "instrument": self.instrument, "feed": self.feed_info}
         self.state = st
         try:
             STATE.publish(st, os.path.join(self.data_dir, "live_state.json"))   # also for other tools / analysis
@@ -531,6 +555,7 @@ class Collector:
 
     # ---- Upstox
     def _run_upstox(self, claude=False, gen=0, stop=None, **_):
+        stream = None
         try:
             token = saved_token(self.cfg)
             if not token:
@@ -561,6 +586,9 @@ class Collector:
             profile = self._new_profile(strat)
             self.note("Market profile: loading NIFTY 50 spot candles (previous days cached in data/profile_history)")
             profile.load_upstox(token, day, backfill_today=False)     # today's minutes come from the resume
+            stream = wsev = None
+            if live and self.feed_mode == "ws":
+                stream, wsev = self._start_stream(feed, token, gen)
             prev_oi = {}
             if live:
                 try:
@@ -605,38 +633,140 @@ class Collector:
                 return self._closed_loop(gen, stop, claude, strat, bridge, profile, last_ev, day, "UPSTOX", rep)
             self._set_status(gen, "live", self._detail(rep, True))
             rec = _Recorder(store, strat, profile)
-            fails = 0
-            while not stop.is_set():
-                if not market_open_now():
-                    self.note("Market closed (15:30 IST): no more live polling")
-                    return self._closed_loop(gen, stop, claude, strat, bridge, profile, last_ev, day, "UPSTOX", rep)
-                try:
-                    ev = feed.fetch()
-                    fails = 0
-                except Exception as e:
-                    fails += 1
-                    self.note(f"Upstox poll failed: {e}")
-                    if fails >= 5 and ("401" in str(e) or "token" in str(e).lower()):
-                        raise RuntimeError("Upstox token expired or invalid. Log in again from the sidebar.")
-                    stop.wait(feed.poll)
-                    continue
-                if ev:
-                    if not self._mine(gen):
-                        break
-                    self.polls += 1
-                    self._tick_profile(profile, ev)
-                    strat.on_event(ev)
-                    rec.after_event(strat, profile, ev)
-                    self._publish(strat, ev, "UPSTOX LIVE", gen, bridge, profile)
-                    last_ev = ev
-                stop.wait(feed.poll)
-            self._set_status(gen, "stopped", "")
+            if stream is not None:
+                stream.drain_ticks()             # ticks of minutes the catch-up already replayed
+            try:
+                return self._live_loop(gen, stop, claude, feed, strat, bridge, profile, rec, stream, wsev,
+                                       last_ev, day, rep)
+            finally:
+                self._stop_stream(stream)
         except Exception as e:
+            self._stop_stream(stream)
             if self._mine(gen):
                 self.error = str(e)
                 self.status = "error"
                 self.note("ERROR: " + str(e))
                 self.note(traceback.format_exc(limit=3))
+
+    # ---- the WebSocket (ws_feed.py)
+    def _start_stream(self, feed, token, gen):
+        """Start the V3 WebSocket (before the resume, so it is warm when the live loop begins). (stream, events) or
+        (None, None) if it cannot start: the desk then polls REST."""
+        import ws_feed as W
+        try:
+            keys = feed.option_keys()
+            spot = None
+            try:
+                rows = feed.chain_rows()
+                spot = rows[0]["underlying_spot_price"] if rows else None
+            except Exception:
+                rows = None
+            stream = W.UpstoxStream(token, feed.fut_key, feed.INDEX_KEY, keys, self.cfg.strategy.strike_step,
+                                    tick_dir=os.path.join(self.data_dir, "ticks"), note=self.note,
+                                    market_open=market_open_now, fixtures_dir=P.root("tests", "fixtures", "upstox_v3"))
+            if not stream.window(int(round((spot or 0) / self.cfg.strategy.strike_step) * self.cfg.strategy.strike_step)):
+                self.note("WebSocket: no option keys for the ATM window; streaming futures and spot only")
+            if not self._mine(gen):
+                return None, None
+            self._stop_stream(self._stream)
+            self._stream = stream.start(spot)
+            wsev = W.WsEvents(stream, feed, note=self.note)
+            wsev.rows, wsev.rows_at = rows, (time.monotonic() if rows else None)
+            self.note(f"WebSocket (Upstox V3): connecting; {len(stream.opt_subscribed)} option keys around ATM "
+                      f"{stream.center}, ticks recorded to data/ticks/")
+            return stream, wsev
+        except Exception as e:
+            self.note(f"WebSocket not started ({e}); using REST polling")
+            self.note(traceback.format_exc(limit=3))
+            return None, None
+
+    def _feed_status(self, stream, using_ws, fallback_reason=None):
+        if stream is None:
+            info = {"type": "REST polling", "stale": False, "ups": None, "age": None}
+        else:
+            st = stream.status()
+            info = {"type": "WebSocket" if using_ws else "REST fallback", "stale": bool(st["stale"]),
+                    "ups": st["updates_per_sec"], "age": st["fut_age"], "state": st["state"],
+                    "reconnects": st["reconnects"], "options": st["options"], "center": st["center"],
+                    "ticks_written": st["ticks_written"], "error": st["error"], "reason": fallback_reason}
+        info["at"] = time.time()
+        self.feed_info = info
+        return info
+
+    def _live_loop(self, gen, stop, claude, feed, strat, bridge, profile, rec, stream, wsev, last_ev, day, rep):
+        """Every ~2 s: one event from the WebSocket state (or a REST poll as fallback) through every engine."""
+        import ws_feed as W
+        fails = 0
+        using_ws = False
+        last_rest = 0.0
+        self._feed_status(stream, False)
+        while not stop.is_set():
+            if not market_open_now():
+                self.note("Market closed (15:30 IST): no more live data")
+                self._stop_stream(stream)
+                self._feed_status(None, False)
+                return self._closed_loop(gen, stop, claude, strat, bridge, profile, last_ev, day, "UPSTOX", rep)
+            ev = None
+            reason = None
+            if stream is not None:
+                if stream.auth_failed:
+                    raise RuntimeError("Upstox token expired or invalid (401). Log in to Upstox again from the "
+                                       "sidebar, then press Restart.")
+                if stream.healthy():
+                    if not using_ws:
+                        self.note("WebSocket delivering: order flow from every futures update"
+                                  + (" (back from REST fallback)" if last_rest else ""))
+                        feed.prev_vol = None             # REST and stream volumes never mixed in one difference
+                        using_ws = True
+                    ticks = stream.drain_ticks()
+                    W.feed_ticks_to_flow(strat.flow, ticks)
+                    wsev.refresh_rest()
+                    try:
+                        ev = wsev.event()
+                    except Exception as e:
+                        self.note(f"WebSocket event build failed: {e}")
+                        self.note(traceback.format_exc(limit=3))
+                    if ev is not None:
+                        stream.recenter(ev["spot"])
+                else:
+                    stream.drain_ticks()                 # REST counts this volume: drop the ticks
+                    reason = "Feed stale" if stream.stale() else "WebSocket connecting"
+                    if using_ws:
+                        self.note(f"Feed stale: no futures update for {W.STALE_S:.0f} s; switching to REST "
+                                  "polling (the WebSocket keeps retrying in the background)")
+                        feed.prev_vol = None
+                        using_ws = False
+                    if strat.flow:
+                        strat.flow.set_tick_mode(False)
+            if ev is None:                               # REST: fallback, or the stream had no event this cycle
+                try:
+                    ev = feed.fetch()
+                    fails = 0
+                    last_rest = time.time()
+                except Exception as e:
+                    fails += 1
+                    self.note(f"Upstox poll failed: {e}")
+                    if fails >= 5 and ("401" in str(e) or "token" in str(e).lower()):
+                        raise RuntimeError("Upstox token expired or invalid. Log in again from the sidebar.")
+                    self._feed_status(stream, False, reason)
+                    stop.wait(feed.poll)
+                    continue
+                if ev is not None and stream is not None:
+                    stream.recenter(ev["spot"])
+            self._feed_status(stream, using_ws and ev is not None and ev.get("feed") == "ws", reason)
+            if ev:
+                if not self._mine(gen):
+                    break
+                self.polls += 1
+                self._tick_profile(profile, ev)
+                strat.on_event(ev)
+                rec.after_event(strat, profile, ev, source="ws" if ev.get("feed") == "ws" else "live")
+                self._publish(strat, ev, "UPSTOX LIVE (WebSocket)" if ev.get("feed") == "ws" else
+                              ("UPSTOX LIVE (REST fallback)" if stream is not None else "UPSTOX LIVE"),
+                              gen, bridge, profile)
+                last_ev = ev
+            stop.wait(feed.poll)
+        self._set_status(gen, "stopped", "")
 
     def _closed_loop(self, gen, stop, claude, strat, bridge, profile, last_ev, day, label, rep):
         """After hours / weekend: show the rebuilt session (no live polling) and re-publish every 30 s. When a new

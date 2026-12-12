@@ -7,6 +7,10 @@ tell us which side was the aggressor. Each poll we take the volume traded since 
   - in between: tick rule (up-tick = buy, down-tick = sell, unchanged = same side as last time)
 So delta, CVD and the footprint are ESTIMATES. Use them as a confirmation filter, never on their own.
 
+With the Upstox WebSocket (ws_feed.py) the collector calls on_tick() for EVERY futures update instead: the volume
+of an update = change in cumulative volume traded today, classified against the best bid/ask just before it.
+Those bars are marked source="ws" (REST-poll bars stay "rest"; a bar with both is "mixed").
+
 Per 1-minute bar it keeps: buy/sell volume at each price bucket, delta, cumulative delta (CVD), POC,
 stacked imbalances, absorption and delta divergence. Every closed bar is appended to
 data/footprint_YYYY-MM-DD.csv for later study in Excel/pandas.
@@ -30,6 +34,7 @@ class FlowBar:
     levels: Dict[float, List[float]] = field(default_factory=dict)   # bucket price -> [buy_vol, sell_vol]
     cvd_end: float = 0.0
     estimated: bool = False                      # True = estimated from a 1-min candle (desk was off), see below
+    source: str = "rest"                         # rest (2 s polls) / ws (every WebSocket tick) / mixed / estimated
 
     @property
     def vol(self):
@@ -61,33 +66,113 @@ class OrderFlow:
         self.prev_px = self.prev_bid = self.prev_ask = None
         self.last_side = 1
         self.log_path = os.path.join(log_dir, f"footprint_{day}.csv") if day else None
+        self.tick_mode = False                   # True while the WebSocket feeds on_tick(): on_event adds no volume
+        self.prev_cum = None                     # cumulative volume of the previous tick (on_tick)
+        self.ticks = 0
+        self._closed: List[FlowBar] = []         # bars closed by on_tick, handed out by the next on_event
+        self.book: Optional[dict] = None         # latest real order book (on_depth): total and top-5 imbalance
 
     # ---------------------------------------------------------------- feed every poll
+    def _close_cur(self):
+        self.cur.cvd_end = self.cvd
+        self.bars.append(self.cur)
+        self._log(self.cur)
+        return self.cur
+
+    def _add_volume(self, b: FlowBar, price, vol):
+        side = self._classify(price)
+        lvl = round(price / self.bucket) * self.bucket
+        cell = b.levels.setdefault(lvl, [0.0, 0.0])
+        if side > 0:
+            b.buy += vol; cell[0] += vol; self.cvd += vol
+        else:
+            b.sell += vol; cell[1] += vol; self.cvd -= vol
+        self.last_side = side
+
     def on_event(self, ts, price, vol_delta, bid=None, ask=None):
-        """Returns the FlowBar that just closed (once a minute), else None."""
+        """Returns the FlowBar that just closed (once a minute), else None.
+        In tick mode (WebSocket) the ticks already built the bars: this only closes the bar when the clock has moved
+        to a new minute and hands the strategy the bar that closed; it adds no volume."""
+        if self.tick_mode:
+            return self._on_event_ticks(ts, price)
         start = ts.strftime("%H:%M")
         closed = None
         if self.cur is None or self.cur.start != start:
             if self.cur is not None:
-                self.cur.cvd_end = self.cvd
-                self.bars.append(self.cur)
-                closed = self.cur
-                self._log(closed)
+                closed = self._close_cur()
             self.cur = FlowBar(start, price, price, price, price)
         b = self.cur
         b.h, b.l, b.c = max(b.h, price), min(b.l, price), price
         if vol_delta and vol_delta > 0:
-            side = self._classify(price)
-            lvl = round(price / self.bucket) * self.bucket
-            cell = b.levels.setdefault(lvl, [0.0, 0.0])
-            if side > 0:
-                b.buy += vol_delta; cell[0] += vol_delta; self.cvd += vol_delta
-            else:
-                b.sell += vol_delta; cell[1] += vol_delta; self.cvd -= vol_delta
-            self.last_side = side
+            if b.source == "ws":
+                b.source = "mixed"
+            self._add_volume(b, price, vol_delta)
         self.prev_px = price
         self.prev_bid, self.prev_ask = bid or self.prev_bid, ask or self.prev_ask
         return closed
+
+    # ---------------------------------------------------------------- feed every WebSocket tick
+    def set_tick_mode(self, on: bool):
+        """Switch between ticks (WebSocket) and 2 s polls (REST). Entering tick mode drops the cumulative-volume
+        baseline, so volume already counted by the polls is not counted again."""
+        on = bool(on)
+        if on != self.tick_mode:
+            self.tick_mode = on
+            self.prev_cum = None
+
+    def on_tick(self, ts, price, cum_vol, bid=None, ask=None):
+        """One futures update. Volume = change in cumulative volume traded today (zero or negative = none; a drop,
+        e.g. a new day, resets the baseline). Classified against the best bid/ask BEFORE this update:
+        price >= previous ask -> BUY, <= previous bid -> SELL, in between -> tick rule. Returns the bar that closed
+        (when this tick starts a new minute), else None. ts = exchange time (IST)."""
+        if not price:
+            return None
+        start = ts.strftime("%H:%M")
+        closed = None
+        if self.cur is None or start > self.cur.start:
+            if self.cur is not None:
+                closed = self._close_cur()
+                self._closed.append(closed)
+            self.cur = FlowBar(start, price, price, price, price, source="ws")
+        b = self.cur                             # a late tick (older minute) counts in the current bar
+        b.h, b.l, b.c = max(b.h, price), min(b.l, price), price
+        vol = 0.0
+        if cum_vol is not None:
+            if self.prev_cum is None or cum_vol < 0.5 * self.prev_cum:
+                self.prev_cum = cum_vol          # first tick / day reset: new baseline, no volume
+            elif cum_vol > self.prev_cum:
+                vol = float(cum_vol - self.prev_cum)
+                self.prev_cum = cum_vol
+            # a small drop (an out-of-order update) is ignored and keeps the baseline: nothing counted twice
+        if vol > 0:
+            if b.source == "rest":
+                b.source = "mixed"
+            self._add_volume(b, price, vol)
+        self.ticks += 1
+        self.prev_px = price
+        self.prev_bid, self.prev_ask = bid or self.prev_bid, ask or self.prev_ask
+        return closed
+
+    def _on_event_ticks(self, ts, price):
+        start = ts.strftime("%H:%M")
+        if self.cur is None:
+            self.cur = FlowBar(start, price, price, price, price, source="ws")
+        elif start > self.cur.start:             # no tick yet in the new minute: close the old bar on the clock
+            self._closed.append(self._close_cur())
+            self.cur = FlowBar(start, price, price, price, price, source="ws")
+        out = self._closed[-1] if self._closed else None
+        self._closed = []
+        return out
+
+    def on_depth(self, tbq=None, tsq=None, depth=None):
+        """Real order book from the WebSocket: total buy/sell quantity and the top-5 levels."""
+        d = depth or {}
+        b5 = sum((x or {}).get("quantity") or 0 for x in (d.get("buy") or [])[:5])
+        s5 = sum((x or {}).get("quantity") or 0 for x in (d.get("sell") or [])[:5])
+        self.book = {"total_ratio": (tbq / tsq) if tbq and tsq else None,
+                     "top5_ratio": (b5 / s5) if b5 and s5 else None,
+                     "top5_buy": b5, "top5_sell": s5, "tbq": tbq, "tsq": tsq}
+        return self.book
 
     def _classify(self, price):
         if self.prev_ask and price >= self.prev_ask:
@@ -203,7 +288,11 @@ class OrderFlow:
         last = bars[-1]
         bi, si = self.stacked_imbalances(last)
         return {
-            "note": "estimated from ~1-2s snapshots (no exchange aggressor flag): use as confirmation only",
+            "note": ("estimated from every WebSocket futures update (no exchange aggressor flag): use as "
+                     "confirmation only" if last.source == "ws" else
+                     "estimated from ~1-2s snapshots (no exchange aggressor flag): use as confirmation only"),
+            "source": last.source,
+            "order_book": self.book,
             "cvd": round(self.cvd),
             "last_bars": [{"t": b.start, "c": round(b.c, 1), "vol": round(b.vol), "delta": round(b.delta),
                            "delta_pct": round(b.delta_pct), "poc": b.poc} for b in bars],
@@ -218,18 +307,31 @@ class OrderFlow:
             return
         try:
             new = not os.path.exists(self.log_path)
+            with_src = new or _has_source_col(self.log_path)   # files from older code keep their 14 columns
             os.makedirs(os.path.dirname(self.log_path) or ".", exist_ok=True)
             with open(self.log_path, "a", newline="") as f:
                 w = csv.writer(f)
                 if new:
-                    w.writerow(["bar", "open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "delta",
-                                "delta_pct", "cvd", "poc", "levels(price:buy/sell)", "estimated"])
-                w.writerow([bar.start, bar.o, bar.h, bar.l, bar.c, round(bar.vol), round(bar.buy), round(bar.sell),
-                            round(bar.delta), round(bar.delta_pct, 1), round(bar.cvd_end), bar.poc,
-                            " ".join(f"{p:.0f}:{v[0]:.0f}/{v[1]:.0f}" for p, v in sorted(bar.levels.items())),
-                            1 if bar.estimated else 0])
+                    w.writerow(FOOTPRINT_HEADER)
+                row = [bar.start, bar.o, bar.h, bar.l, bar.c, round(bar.vol), round(bar.buy), round(bar.sell),
+                       round(bar.delta), round(bar.delta_pct, 1), round(bar.cvd_end), bar.poc,
+                       " ".join(f"{p:.0f}:{v[0]:.0f}/{v[1]:.0f}" for p, v in sorted(bar.levels.items())),
+                       1 if bar.estimated else 0]
+                w.writerow(row + ([bar.source] if with_src else []))
         except OSError:
             pass
+
+
+FOOTPRINT_HEADER = ["bar", "open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "delta",
+                    "delta_pct", "cvd", "poc", "levels(price:buy/sell)", "estimated", "source"]
+
+
+def _has_source_col(path):
+    try:
+        with open(path, newline="") as f:
+            return "source" in (f.readline() or "")
+    except OSError:
+        return False
 
 
 def estimate_from_candle(start, o, h, l, c, vol, prev_cvd=0.0, bucket=5.0) -> FlowBar:
@@ -241,11 +343,12 @@ def estimate_from_candle(start, o, h, l, c, vol, prev_cvd=0.0, bucket=5.0) -> Fl
     buy, sell = (vol + delta) / 2, (vol - delta) / 2
     lvl = round(c / bucket) * bucket
     return FlowBar(start, o, h, l, c, buy=buy, sell=sell, levels={lvl: [buy, sell]} if vol else {},
-                   cvd_end=prev_cvd + delta, estimated=True)
+                   cvd_end=prev_cvd + delta, estimated=True, source="estimated")
 
 
 def load_footprint_csv(path) -> Dict[str, FlowBar]:
-    """Bars saved by OrderFlow._log, keyed "HH:MM" (first copy wins). Older files have no "estimated" column."""
+    """Bars saved by OrderFlow._log, keyed "HH:MM" (first copy wins). Older files have no "estimated" / "source"
+    column (source then = "estimated" or "rest")."""
     out: Dict[str, FlowBar] = {}
     if not path or not os.path.exists(path):
         return out
@@ -262,9 +365,11 @@ def load_footprint_csv(path) -> Dict[str, FlowBar]:
                         p, bs = cell.split(":")
                         b, s = bs.split("/")
                         levels[float(p)] = [float(b), float(s)]
+                    est = len(r) > 13 and r[13].strip() in ("1", "True", "true")
+                    src = (r[14].strip() if len(r) > 14 else "") or ("estimated" if est else "rest")
                     out[r[0]] = FlowBar(r[0], float(r[1]), float(r[2]), float(r[3]), float(r[4]),
                                         buy=float(r[6]), sell=float(r[7]), levels=levels, cvd_end=float(r[10]),
-                                        estimated=len(r) > 13 and r[13].strip() in ("1", "True", "true"))
+                                        estimated=est, source=src)
                 except (ValueError, IndexError):
                     continue
     except OSError:

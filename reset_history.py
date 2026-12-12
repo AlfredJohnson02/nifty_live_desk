@@ -11,6 +11,7 @@ What is removed (after zipping it into backups/history_backup_<YYYY-MM-DD_HHMM>.
   data/daily_results.csv, data/daily_results_SIM.csv          one row per day
   data/session/, data/session_SIM/                            saved minute data
   data/footprint_*.csv                                        old order-flow files (live and SIM)
+  data/ticks/                                                 raw WebSocket ticks (parquet, ws_feed.py)
   data/live_state.json                                        the last published desk state
   claude_log.jsonl                                            Claude's past views
 Never touched: .upstox_token, config files, .streamlit/, code, tests, requirements, backups/, data/profile_history/.
@@ -47,6 +48,7 @@ TARGETS = [
     "data/daily_results.csv", "data/daily_results_SIM.csv",
     "data/session/", "data/session_SIM/",
     "data/footprint_*.csv",
+    "data/ticks/",
     "data/live_state.json", "data/live_state.json.tmp",
     "data/ui_prefs.json", "data/ui_prefs.json.tmp",
     "data/*.tmp", "data/history/*.tmp",

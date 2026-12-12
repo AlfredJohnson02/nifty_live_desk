@@ -11,7 +11,7 @@ estimated volume footprint, and shows what to buy (or why to wait). You place ev
 1. Python 3.10+ installed (tick "Add Python to PATH" when installing).
 2. Extract the zip, e.g. to `C:\Users\alfsj\PycharmProjects\nifty_live_desk`
 3. Double-click `run_live_desk.bat`
-   - First time only: creates `.venv` and installs streamlit, plotly, pandas (1-2 min)
+   - First time only: creates `.venv` and installs the packages in requirements.txt (1-2 min)
    - Your browser opens http://localhost:8501
 
 Manual alternative (PowerShell):
@@ -43,7 +43,8 @@ The keys set for the old project are Windows-wide, so this project picks them up
 2. Sidebar → **🔑 Log in to Upstox** → click the link → sign in to Upstox.
 3. The browser lands on `http://127.0.0.1:5000/callback?code=...` and shows "can't connect" — that is normal.
    Copy that whole address, paste it in the box, press **Save token**.
-4. Data source **Upstox (live)** → **▶ Start**. The header turns LIVE and updates every ~2 s.
+4. Data source **Upstox (live)**, Data feed **WebSocket** (default) → **▶ Start**. The header turns LIVE and the
+   page state updates every ~2 s; the order flow is built from every streamed futures update (section 4a).
 5. Optional: tick **Claude reviews setups** (needs Claude Code installed and logged in, as in the old project).
 
 Tokens expire every morning, so step 2-3 is daily. Outside market hours it shows one snapshot every 30 s.
@@ -81,8 +82,50 @@ detail (KPIs, plain-English summary, trades with cards, session chart), analysis
 bars, R histogram, win / loss / square-off donut, by entry hour, CE vs PE, by exit reason, Claude vs rules-only,
 by confirmations) and downloads (day Excel, range Excel, CSV). Every block can be minimised (remembered).
 
+## 4a. Live data: Upstox WebSocket (Market Data Feed V3)
+`ws_feed.py` opens ONE WebSocket (a normal account allows 2) to the official V3 feed: it calls
+`GET /v3/feed/market-data-feed/authorize`, connects to the returned `wss://` URL and decodes the protobuf messages
+(`MarketDataFeedV3.proto`, compiled module from the official `upstox-python-sdk`).
+
+| Instrument | Mode | Used for |
+|---|---|---|
+| Nifty current-month futures (same contract as before) | full | LTP, last traded qty, volume today, 5-level depth, total buy/sell qty, OI |
+| NIFTY 50 index | ltpc | spot |
+| current-expiry options, ATM ±10 strikes, CE + PE (42 keys) | full | bid/ask, depth, volume, OI, Greeks, IV (full mode carries Greeks) |
+
+- The option window re-centres when spot moves more than 2 strikes from the subscribed ATM (subscribe the new
+  strikes, unsubscribe the old ones, same connection).
+- The collector keeps its ~2 s loop and builds the same event for the engines from the streamed state. Option
+  fields the stream lacks (previous-day OI, previous close, PCR, strikes beyond ±10) come from one REST option-chain
+  call at startup and every 5 minutes.
+- **Order flow**: every futures update goes to `OrderFlow.on_tick()`. Volume = change in volume traded today; it is a
+  BUY at/above the previous best ask, a SELL at/below the previous best bid, tick rule in between. Bars built this
+  way are saved with `source = ws` in `data/footprint_<date>.csv` (polled bars: `rest`, candle estimates:
+  `estimated`). The order-book imbalance uses the real depth (total buy/sell qty and top-5 levels).
+- **Raw ticks**: every futures and option update is saved to `data/ticks/<YYYY-MM-DD>/<instrument>.parquet`
+  (NIFTY_FUT, NIFTY_<strike>_<CE|PE>; written every 45 s and at Stop). Columns: exch_time (last trade time),
+  feed_time, recv_time, instrument_key, ltp, ltq, vtt (volume today), bid, ask, bid_qty, ask_qty, tbq, tsq, oi, iv,
+  delta, theta, gamma, vega. Read one with `ws_feed.read_ticks(path)` (pandas).
+- **Reliability**: reconnects with backoff 1, 2, 5, 10, 30 s, with a fresh authorize every time, then re-subscribes.
+  No futures update for 10 s during market hours → red **Feed stale** badge, the desk polls REST while the
+  WebSocket keeps retrying, and switches back by itself when updates return. An expired token (401) stops the
+  retries: "Log in to Upstox again". Stop / Restart unsubscribes, closes the socket and writes the tick files.
+- The restart catch-up (`resume.py`) is unchanged: 1-minute candles from REST. Minutes saved while the WebSocket
+  was live keep their tick-based order flow (`source` ws in futures_1m.csv and the footprint CSV).
+- The first live run saves a few real messages to `tests/fixtures/upstox_v3/live_*.bin` for the decoding tests.
+
+**Check it live (09:15-09:20 IST):** the status strip shows `Feed: WebSocket · N updates/s · last futures update
+0.xs ago` (a few to tens of updates per second is normal; the age should stay under ~2 s). The **Collector log**
+shows `WebSocket connected: futures + 42 options (full), NIFTY 50 (ltpc)`, then one line per mode listing the
+fields received, e.g. `WebSocket futures update (full mode, NIFTY_FUT): fullFeed.marketFF: ltpc{...}
+marketLevel{bidAskQuote[5]...} ... | present: OI, 5-level depth, total buy/sell qty` and the same for an option with
+`Greeks, IV` present, and `WebSocket delivering: order flow from every futures update`. After a minute,
+`data/footprint_<date>.csv` rows end in `ws`; after ~45 s, `data/ticks/<date>/` has parquet files.
+
 ## Sidebar
 - **Data source** can be switched any time: pick it and press **⟳ Restart** (or ■ Stop, then ▶ Start)
+- **Data feed** (Upstox): **WebSocket** (default, REST as automatic fallback) or **REST polling** (the old ~2 s
+  option chain + futures quote poll). Press **⟳ Restart** after changing it.
 - **Auto-refresh the page every 1-30 minutes** (data is still collected every ~2 s in the background;
   **🔄 Refresh now** redraws immediately)
 - **Candle timeframe** 1, 2, 3, 5, 10, 15 or 30 minutes (charts and footprint)
@@ -102,7 +145,8 @@ Engine A paper sizing (`StrategyConfig`, also in the sidebar under **Trades & Cl
 Lots = floor(upper ÷ (premium × 65)); below the lower limit is taken but flagged. Net = gross − estimated charges
 (`triggers.estimate_charges`). Sizing never changes Engine A's entries, stops, 1:2 target or exits.
 
-Files written in this folder: `.upstox_token`, `data/` (live_state.json, footprint CSVs, and for Engine A:
+Files written in this folder: `.upstox_token`, `data/` (live_state.json, footprint CSVs, `ticks/` raw WebSocket
+ticks, and for Engine A:
 `strategy_journal.jsonl` / `strategy_journal_SIM.jsonl` — every ENTRY, SL_MOVED, EXIT, SKIPPED and CLAUDE_VIEW with
 origin LIVE or REPLAY, live records always win over a replay — and the per-day archives
 `strategy_history/<date>/` / `strategy_history_SIM/<date>/` with trades.csv, summary.json, journal.jsonl).
@@ -114,7 +158,11 @@ origin LIVE or REPLAY, live records always win over a replay — and the per-day
 - 401 / token errors → log in again; the token is from a previous day.
 - Page stuck "Collecting the first data" → wait ~10 s (instrument list download); check **Collector log**.
 - Stale warning (> 30 s) → network or Upstox down; press Stop, then Start.
+- Red **Feed stale** badge → the WebSocket stopped delivering; the desk is on REST polling and keeps reconnecting
+  (see "WebSocket dropped ... reconnecting" in the Collector log). It returns to WebSocket by itself.
+- "Log in to Upstox again" → the token expired (401); log in from the sidebar and press ⟳ Restart.
 
 ## Caveats
-- Order flow is estimated from 1-2 s snapshots, not exchange buy/sell flags. Use it to confirm.
+- Order flow is estimated: from every streamed futures update (WebSocket) or from 1-2 s snapshots (REST), never
+  from exchange buy/sell flags. Use it to confirm.
 - Rule-based tool, not financial advice. Paper trade first.
